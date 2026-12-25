@@ -1,0 +1,62 @@
+#!/usr/bin/env bun
+import { runAuditCommand } from './commands/audit';
+import { runBriefCommand } from './commands/brief';
+import { runConfirmCommand } from './commands/confirm';
+import { runDoctor } from './commands/doctor';
+import { runInit } from './commands/init';
+import { runPatchCommand } from './commands/patch';
+import { runResumeCommand } from './commands/resume';
+import { runRouterCommand } from './commands/router';
+
+function printHelp(): void {
+  console.log(`Shrike — Defensive White-box AppSec Audit & Dynamic Verification CLI
+
+Usage:
+  shrike init [--force]
+  shrike doctor [--json]
+  shrike router test [--config <path>] [--role <name>] [--live] [--json]
+  shrike brief <target-path> [--out <file>] [--config <path>] [--offline]
+  shrike audit -t <target-path> [-t <live-url>] [--brief <file>] [--entry <spec>] [--scope auto|diff|full] [--mode quick|standard|deep] [--verify auto|dynamic|static-only] [--patch] [-n] [--fail-on high|medium] [--format md,json,sarif]
+  shrike confirm <run-id> [--runs-dir <dir>] [--set <id>=protected|unprotected[:evidence]]
+  shrike resume [run-id] [--runs-dir <dir>] [--verify auto|dynamic|static-only] [--patch]
+  shrike patch list <run-id> [--runs-dir <dir>] [--status approved|withheld]
+  shrike patch diff <run-id> <finding-id> [--runs-dir <dir>]
+  shrike patch apply <run-id> <finding-id> [--runs-dir <dir>] [--repo <path>] [--dry-run]
+`);
+}
+
+async function main(): Promise<number> {
+  const args = process.argv.slice(2);
+  const cmd = args[0];
+
+  if (!cmd || cmd === '-h' || cmd === '--help' || cmd === 'help') {
+    printHelp();
+    return 0;
+  }
+
+  switch (cmd) {
+    case 'init':
+      return runInit(args.slice(1));
+    case 'doctor':
+      return runDoctor(args.slice(1));
+    case 'router':
+      return await runRouterCommand(args.slice(1));
+    case 'brief':
+      return await runBriefCommand(args.slice(1));
+    case 'audit':
+      return await runAuditCommand(args.slice(1));
+    case 'confirm':
+      return await runConfirmCommand(args.slice(1));
+    case 'resume':
+      return await runResumeCommand(args.slice(1));
+    case 'patch':
+      return await runPatchCommand(args.slice(1));
+    default:
+      console.error(`Unknown command: ${cmd}`);
+      printHelp();
+      return 1;
+  }
+}
+
+const code = await main();
+process.exit(code);

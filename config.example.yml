@@ -1,0 +1,252 @@
+# Shrike 配置文件模板 (OMP 风格 modelRoles + policyZone 硬隔离)
+# 复制为 ~/.shrike/config.yml 或项目根目录 .shrike/config.yml 后按需修改
+
+version: 1
+
+# ------------------------------------------------------------------------------
+# 1. 模型供应商与运行时定义 (providers)
+# ------------------------------------------------------------------------------
+providers:
+  # BYOS 本地 Coding Agent 运行时 (复用已有订阅，省 API 成本)
+  claude_code:
+    runtime: harness_acp            # 亦支持 claude-agent-sdk / acp
+    command: claude
+    policyZone: defensive_frontier
+    billing: subscription
+    defaultArgs: []
+
+  codex_local:
+    runtime: harness_jsonrpc        # codex app-server stdio JSON-RPC
+    command: codex
+    policyZone: defensive_frontier
+    billing: subscription
+
+  # Direct API 运行时 (适合 CI/CD 无人值守或无需本地 CLI 的场景)
+  anthropic_api:
+    runtime: direct_api
+    adapter: anthropic
+    apiKeyEnv: ANTHROPIC_API_KEY
+    policyZone: defensive_frontier
+    billing: metered_usd
+    promptCaching: true
+    timeoutSec: 120
+
+  openai_api:
+    runtime: direct_api
+    adapter: openai
+    apiKeyEnv: OPENAI_API_KEY
+    policyZone: defensive_frontier
+    billing: metered_usd
+    promptCaching: true
+    timeoutSec: 120
+
+  # 自托管开源无审查模型 (vLLM / SGLang / LiteLLM OpenAI 兼容网关)
+  # 专用于隔离沙箱内的动态 PoC 验证与并发竞态实锤
+  local_deepseek:
+    runtime: openai_compat
+    baseUrl: http://127.0.0.1:8000/v1
+    apiKeyEnv: LOCAL_VLLM_API_KEY
+    policyZone: sandbox_verifier
+    billing: self_hosted
+    capabilities:
+      replayReasoningContent: true  # 多轮 tool-call 保留并回放 reasoning_content
+      strictToolSchema: false       # 兼容开源模型的非 strict JSON schema
+      rewriteToolCallIds: true      # 自动给每轮 tool_call_id 加 turn 前缀防冲突
+      repairMalformedToolJson: true # 畸形 JSON 容错修复或干净回传自纠提示
+      maxToolCallsPerTurn: 16       # 防止单轮退化生成海量重复调用
+      firstEventTimeoutSec: 30
+      streamIdleTimeoutSec: 45
+      totalTimeoutSec: 240
+      disableStreamingFallback: true
+      maxToolOutputLines: 300       # 超长输出落盘 .shrike-spill/
+      maxToolOutputBytes: 24576
+
+  # 同属 sandbox_verifier 域的备用自托管模型 (可选)
+  local_deepseek_backup:
+    runtime: openai_compat
+    baseUrl: http://127.0.0.1:8001/v1
+    apiKeyEnv: LOCAL_VLLM_API_KEY
+    policyZone: sandbox_verifier
+    billing: self_hosted
+    capabilities:
+      replayReasoningContent: true
+      strictToolSchema: false
+      rewriteToolCallIds: true
+      repairMalformedToolJson: true
+      streamIdleTimeoutSec: 60
+
+  # 轻量辅助域 (fast_utility) 专用 Provider：与业务审计/沙箱验证域严格分离
+  local_utility:
+    runtime: openai_compat
+    baseUrl: http://127.0.0.1:8000/v1
+    apiKeyEnv: LOCAL_VLLM_API_KEY
+    policyZone: fast_utility
+    billing: self_hosted
+    capabilities:
+      replayReasoningContent: false
+      strictToolSchema: false
+      rewriteToolCallIds: true
+      repairMalformedToolJson: true
+      streamIdleTimeoutSec: 30
+
+  anthropic_utility:
+    runtime: direct_api
+    adapter: anthropic
+    apiKeyEnv: ANTHROPIC_API_KEY
+    policyZone: fast_utility
+    billing: metered_usd
+    promptCaching: true
+    timeoutSec: 60
+
+# ------------------------------------------------------------------------------
+# 2. 安全策略隔离域 (policyZones)
+# ------------------------------------------------------------------------------
+policyZones:
+  # 硬规则：禁止跨 Zone 静默 Fallback，规避 OMP 未配置角色跳云端的问题
+  strictZoneIsolation: true
+  defensive_frontier:
+    allowCloudProviders: true
+    allowRawExploitPayloads: false
+  sandbox_verifier:
+    allowCloudProviders: false      # 严禁将动态验证脚本或测试细节发往第三方云
+    onAllUnavailable: downgrade_static_only
+  fast_utility:
+    allowCloudProviders: true
+    allowRawExploitPayloads: false
+
+# ------------------------------------------------------------------------------
+# 3. 逻辑角色路由表 (modelRoles)
+#    代码只引用 Role，不硬编码模型名
+# ------------------------------------------------------------------------------
+modelRoles:
+  brief_architect:
+    primary: claude_code/claude-opus-4.5
+    effort: high
+    policyZone: defensive_frontier
+
+  auditor_deep:
+    primary: claude_code/claude-opus-4.5
+    effort: high
+    policyZone: defensive_frontier
+
+  poc_verifier:
+    primary: local_deepseek/deepseek-flash-1214
+    effort: medium
+    policyZone: sandbox_verifier
+
+  patch_author:
+    primary: codex_local/gpt-5.4
+    effort: high
+    policyZone: defensive_frontier
+
+  # 建议与 patch_author 异构，避免同源盲区
+  patch_reviewer:
+    primary: anthropic_api/claude-sonnet-4.5
+    effort: high
+    policyZone: defensive_frontier
+
+  smol:
+    primary: local_utility/deepseek-flash-1214
+    effort: low
+    policyZone: fast_utility
+
+# ------------------------------------------------------------------------------
+# 4. 同域重试与降级链 (retry.fallbackChains)
+#    注意：每一条 fallback 必须与 primary 同属同一 policyZone
+# ------------------------------------------------------------------------------
+retry:
+  maxAttemptsPerModel: 3
+  backoffBaseMs: 1000
+  backoffMaxMs: 15000
+  pauseOnQuotaExhausted: true
+  fallbackChains:
+    brief_architect:
+      - claude_code/claude-opus-4.5
+      - anthropic_api/claude-sonnet-4.5
+    auditor_deep:
+      - claude_code/claude-opus-4.5
+      - codex_local/gpt-5.4
+      - anthropic_api/claude-sonnet-4.5
+    poc_verifier:
+      - local_deepseek/deepseek-flash-1214
+      - local_deepseek_backup/deepseek-flash-1214
+    patch_author:
+      - codex_local/gpt-5.4
+      - claude_code/claude-opus-4.5
+    patch_reviewer:
+      - anthropic_api/claude-sonnet-4.5
+      - openai_api/gpt-5.4
+    smol:
+      - local_utility/deepseek-flash-1214
+      - anthropic_utility/claude-haiku-4.5
+
+# ------------------------------------------------------------------------------
+# 5. 静态扫描与 Rust 切片器配置 (staticEngine)
+# ------------------------------------------------------------------------------
+staticEngine:
+  useNativeIndexer: true            # 使用 @shrike/native (shrike-indexer / shrike-guard)
+  maxCallChainDepth: 6
+  scanners:
+    opengrep: true
+    astGrep: true
+    gitleaks: true
+    trivyFs: true
+  ignoreGlobs:
+    - "**/node_modules/**"
+    - "**/dist/**"
+    - "**/target/**"
+    - "**/.git/**"
+
+# ------------------------------------------------------------------------------
+# 6. Docker 动态沙箱与 shrike-proxy 配置 (sandbox)
+# ------------------------------------------------------------------------------
+sandbox:
+  backend: docker
+  image: ghcr.io/shrike/sandbox:latest
+  browserImage: ghcr.io/shrike/sandbox-browser:latest # 浏览器扩展层镜像 (按需启用)
+  enableBrowser: false              # 仅测前端 SPA / 复杂登录流时设为 true
+  requiredProtocolLabel: "v1"       # 宿主启动前校验镜像 LABEL shrike.sandbox-protocol
+  verifyMode: auto                  # auto | dynamic | static-only
+  preferredDynamicStrategy:         # auto 模式下的优先级
+    - live_target
+    - container_boot
+    - harness_test
+  deferredBringUp: true             # Stage 0~2 期间后台静默预热容器
+  mountSourceReadOnly: true         # 借鉴 Shannon：审计与验证阶段目标源码只读
+  proxy:
+    enabled: true
+    listenPort: 48080
+    controlPort: 48081
+    redactHeaders:
+      - Authorization
+      - Cookie
+      - Set-Cookie
+      - X-API-Key
+  raceBurst:
+    defaultMode: h1_last_byte       # h1_last_byte | h2_single_packet
+    maxConcurrency: 30
+  resources:
+    memLimit: 4g
+    cpus: 2.0
+    pidsLimit: 512
+    shmSize: 512m
+    logMaxSize: 50m
+    logMaxFile: 3
+  timeoutSec: 300
+
+# ------------------------------------------------------------------------------
+# 7. 预算、轮次与报告输出 (budget / reporting)
+# ------------------------------------------------------------------------------
+budget:
+  maxUsd: null                      # 仅约束 metered_usd Provider；null 表示不限制
+  maxTurnsPerAgent: 40
+  warnThresholds: [0.8, 0.95]
+
+reporting:
+  runsDir: .shrike/runs
+  defaultFormats:
+    - md
+    - json
+    - sarif
+  defaultFailOn: high               # high | medium
+  includeRuledOutSafetyPoints: true # 在 report.md 中列出“已确认的安全点”

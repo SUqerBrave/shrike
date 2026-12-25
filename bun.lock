@@ -1,0 +1,155 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "shrike",
+      "dependencies": {
+        "zod": "^3.24.2",
+      },
+      "devDependencies": {
+        "@types/bun": "latest",
+        "typescript": "^5.8.0",
+      },
+    },
+    "apps/cli": {
+      "name": "@shrike/cli",
+      "version": "0.1.0",
+      "bin": {
+        "shrike": "./src/index.ts",
+      },
+      "dependencies": {
+        "@shrike/core": "workspace:*",
+        "@shrike/mcp-server": "workspace:*",
+        "@shrike/native": "workspace:*",
+        "@shrike/prompts": "workspace:*",
+        "@shrike/router": "workspace:*",
+        "@shrike/schema": "workspace:*",
+        "@shrike/static-engine": "workspace:*",
+        "@shrike/store": "workspace:*",
+        "@shrike/worktree": "workspace:*",
+      },
+    },
+    "packages/core": {
+      "name": "@shrike/core",
+      "version": "0.1.0",
+      "dependencies": {
+        "@shrike/mcp-server": "workspace:*",
+        "@shrike/prompts": "workspace:*",
+        "@shrike/router": "workspace:*",
+        "@shrike/sandbox": "workspace:*",
+        "@shrike/schema": "workspace:*",
+        "@shrike/static-engine": "workspace:*",
+        "@shrike/store": "workspace:*",
+        "@shrike/worktree": "workspace:*",
+      },
+    },
+    "packages/mcp-server": {
+      "name": "@shrike/mcp-server",
+      "version": "0.1.0",
+      "dependencies": {
+        "@shrike/native": "workspace:*",
+        "@shrike/router": "workspace:*",
+        "@shrike/sandbox": "workspace:*",
+        "@shrike/schema": "workspace:*",
+        "@shrike/store": "workspace:*",
+        "@shrike/worktree": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "packages/native": {
+      "name": "@shrike/native",
+      "version": "0.1.0",
+      "dependencies": {
+        "@shrike/schema": "workspace:*",
+      },
+    },
+    "packages/prompts": {
+      "name": "@shrike/prompts",
+      "version": "0.1.0",
+      "dependencies": {
+        "@shrike/schema": "workspace:*",
+      },
+    },
+    "packages/router": {
+      "name": "@shrike/router",
+      "version": "0.1.0",
+      "dependencies": {
+        "@shrike/schema": "workspace:*",
+      },
+    },
+    "packages/sandbox": {
+      "name": "@shrike/sandbox",
+      "version": "0.1.0",
+      "dependencies": {
+        "@shrike/native": "workspace:*",
+        "@shrike/schema": "workspace:*",
+      },
+    },
+    "packages/schema": {
+      "name": "@shrike/schema",
+      "version": "0.1.0",
+      "dependencies": {
+        "zod": "^3.24.2",
+      },
+    },
+    "packages/static-engine": {
+      "name": "@shrike/static-engine",
+      "version": "0.1.0",
+      "dependencies": {
+        "@shrike/native": "workspace:*",
+        "@shrike/schema": "workspace:*",
+        "@shrike/store": "workspace:*",
+      },
+    },
+    "packages/store": {
+      "name": "@shrike/store",
+      "version": "0.1.0",
+      "dependencies": {
+        "@shrike/schema": "workspace:*",
+      },
+    },
+    "packages/worktree": {
+      "name": "@shrike/worktree",
+      "version": "0.1.0",
+      "dependencies": {
+        "@shrike/schema": "workspace:*",
+      },
+    },
+  },
+  "packages": {
+    "@shrike/cli": ["@shrike/cli@workspace:apps/cli"],
+
+    "@shrike/core": ["@shrike/core@workspace:packages/core"],
+
+    "@shrike/mcp-server": ["@shrike/mcp-server@workspace:packages/mcp-server"],
+
+    "@shrike/native": ["@shrike/native@workspace:packages/native"],
+
+    "@shrike/prompts": ["@shrike/prompts@workspace:packages/prompts"],
+
+    "@shrike/router": ["@shrike/router@workspace:packages/router"],
+
+    "@shrike/sandbox": ["@shrike/sandbox@workspace:packages/sandbox"],
+
+    "@shrike/schema": ["@shrike/schema@workspace:packages/schema"],
+
+    "@shrike/static-engine": ["@shrike/static-engine@workspace:packages/static-engine"],
+
+    "@shrike/store": ["@shrike/store@workspace:packages/store"],
+
+    "@shrike/worktree": ["@shrike/worktree@workspace:packages/worktree"],
+
+    "@types/bun": ["@types/bun@1.5.0", "", { "dependencies": { "bun-types": "1.5.0" } }, "sha512-0M9ZFP/obsQnRCvch2JAtu4i4NOCs3Joij6C/vIeAnAql2Af90NZbgrFIOY/5KCZPQ0ModYyEfF6iCD95zsawQ=="],
+
+    "@types/node": ["@types/node@26.6.12", "", { "dependencies": { "undici-types": "~8.9.0" } }, "sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg=="],
+
+    "bun-types": ["bun-types@1.5.0", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-HRxf3tNMrtEtkN0nxmBQYyMGxXufB67mFDxuDqxjvBsPsl7w1sdegPZbB7m8I57YhK+wMCNQt3yaKI4NFATr6w=="],
+
+    "typescript": ["typescript@5.9.3", "", { "bin": { "tsc": "bin/tsc", "tsserver": "bin/tsserver" } }, "sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw=="],
+
+    "undici-types": ["undici-types@8.9.0", "", {}, "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="],
+
+    "zod": ["zod@3.25.76", "", {}, "sha512-gzUt/qt81nXsFGKIFcC3YnfEAx5NkunCfnDlvuBSSFS02bcXu4Lmea0AFIUwbLWxWPx3d9p8S5QoaujKcNQxcQ=="],
+  }
+}

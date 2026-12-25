@@ -1,0 +1,20 @@
+{
+  "name": "@shrike/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "shrike": "./src/index.ts"
+  },
+  "dependencies": {
+    "@shrike/core": "workspace:*",
+    "@shrike/mcp-server": "workspace:*",
+    "@shrike/native": "workspace:*",
+    "@shrike/prompts": "workspace:*",
+    "@shrike/router": "workspace:*",
+    "@shrike/schema": "workspace:*",
+    "@shrike/static-engine": "workspace:*",
+    "@shrike/store": "workspace:*",
+    "@shrike/worktree": "workspace:*"
+  }
+}
