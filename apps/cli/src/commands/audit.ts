@@ -49,6 +49,7 @@ export async function runAuditCommand(args: string[]): Promise<number> {
   const maxBudgetUsd = maxBudgetRaw ? Number(maxBudgetRaw) : undefined;
   const nonInteractive = args.includes('-n') || args.includes('--non-interactive');
   const enablePatch = args.includes('--patch');
+  const forceDeep = args.includes('--force-deep');
   const failOn = (getFlagValue(args, '--fail-on') ?? 'high') as FindingSeverity;
   const formatRaw = getFlagValue(args, '--format');
   const formats = formatRaw
@@ -83,12 +84,18 @@ export async function runAuditCommand(args: string[]): Promise<number> {
       formats,
       liveTargetUrl,
       enablePatch,
+      forceDeep,
     });
 
     const active = result.findings.filter((f) => f.state !== 'RuledOut');
     console.log(`Audit completed: ${result.runId}`);
     console.log(`  Run dir:        ${result.runDir}`);
     console.log(`  Units audited:  ${result.unitsAudited}`);
+    if (result.routingSummary) {
+      console.log(
+        `  Routing:        deep=${result.routingSummary.deepUnits}, triage=${result.routingSummary.triageUnits}, escalated=${result.routingSummary.escalatedUnits}`,
+      );
+    }
     console.log(`  Active findings:${active.length} (total recorded: ${result.findings.length})`);
     for (const [fmt, path] of Object.entries(result.reportPaths)) {
       console.log(`  Report (${fmt}):  ${path}`);

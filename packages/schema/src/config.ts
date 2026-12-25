@@ -9,6 +9,7 @@ export type PolicyZone = z.infer<typeof PolicyZoneNameSchema>;
 
 export const ModelRoleNameSchema = z.enum([
   'brief_architect',
+  'sast_triage',
   'auditor_deep',
   'poc_verifier',
   'patch_author',
@@ -19,6 +20,7 @@ export type ModelRole = z.infer<typeof ModelRoleNameSchema>;
 
 export const ALL_MODEL_ROLES: readonly ModelRole[] = [
   'brief_architect',
+  'sast_triage',
   'auditor_deep',
   'poc_verifier',
   'patch_author',

@@ -5,6 +5,7 @@ import { runBriefCommand } from './commands/brief';
 import { runConfirmCommand } from './commands/confirm';
 import { runDoctor } from './commands/doctor';
 import { runInit } from './commands/init';
+import { runModelsCommand } from './commands/models';
 import { runPatchCommand } from './commands/patch';
 import { runResumeCommand } from './commands/resume';
 import { runRouterCommand } from './commands/router';
@@ -13,11 +14,13 @@ function printHelp(): void {
   console.log(`Shrike — Defensive White-box AppSec Audit & Dynamic Verification CLI
 
 Usage:
-  shrike init [--force]
+  shrike init [--force] [-i|--interactive]
+  shrike models [interactive|list|set|preset|provider] [--config <path>]
+  shrike config [interactive|list|set|preset|provider] [--config <path>]
   shrike doctor [--json]
   shrike router test [--config <path>] [--role <name>] [--live] [--json]
   shrike brief <target-path> [--out <file>] [--config <path>] [--offline]
-  shrike audit -t <target-path> [-t <live-url>] [--brief <file>] [--entry <spec>] [--scope auto|diff|full] [--mode quick|standard|deep] [--verify auto|dynamic|static-only] [--patch] [-n] [--fail-on high|medium] [--format md,json,sarif]
+  shrike audit -t <target-path> [-t <live-url>] [--brief <file>] [--entry <spec>] [--scope auto|diff|full] [--mode quick|standard|deep] [--force-deep] [--verify auto|dynamic|static-only] [--patch] [-n] [--fail-on high|medium] [--format md,json,sarif]
   shrike bench list|run|import|compare [options]
   shrike confirm <run-id> [--runs-dir <dir>] [--set <id>=protected|unprotected[:evidence]]
   shrike resume [run-id] [--runs-dir <dir>] [--verify auto|dynamic|static-only] [--patch]
@@ -38,7 +41,10 @@ async function main(): Promise<number> {
 
   switch (cmd) {
     case 'init':
-      return runInit(args.slice(1));
+      return await runInit(args.slice(1));
+    case 'models':
+    case 'config':
+      return await runModelsCommand(args.slice(1));
     case 'doctor':
       return runDoctor(args.slice(1));
     case 'router':

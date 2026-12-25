@@ -136,7 +136,8 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
         (call.name === 'agent_finish' ||
           call.name === 'finish_audit' ||
           call.name === 'submit_verification_result' ||
-          call.name === 'submit_patch_review') &&
+          call.name === 'submit_patch_review' ||
+          call.name === 'escalate_to_deep') &&
         result.success === true &&
         result.completed === true
       ) {

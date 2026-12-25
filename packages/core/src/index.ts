@@ -5,4 +5,5 @@ export * from './confirm';
 export * from './verifier';
 export * from './patch-stage';
 export * from './resume';
+export * from './routing-tier';
 export * from './audit-orchestrator';

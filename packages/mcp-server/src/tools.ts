@@ -52,6 +52,11 @@ export interface ToolContext {
   readonly patchChecks?: WorktreeCheckResult[];
   readonly expectedDiffSha256?: string;
   readonly reviewerModel?: string;
+  readonly onEscalate?: (req: {
+    reason: string;
+    suspectedCategories: string[];
+    focusFiles: string[];
+  }) => void;
 }
 
 export interface RegisteredTool {
@@ -1276,6 +1281,52 @@ export function createBuiltinTools(): Record<string, RegisteredTool> {
           success: true,
           completed: true,
           review,
+        };
+      },
+    },
+
+    escalate_to_deep: {
+      definition: {
+        name: 'escalate_to_deep',
+        description:
+          'Escalate the current AuditUnit from sast_triage to auditor_deep when subtle cross-file business logic, AuthN/AuthZ, or concurrency risks are detected.',
+        parameters: {
+          type: 'object',
+          properties: {
+            reason: { type: 'string', description: 'Concrete code-based reason why deep frontier auditing is required.' },
+            suspectedCategories: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Optional suspected vulnerability categories.',
+            },
+            focusFiles: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Optional relative file paths for deep auditor focus.',
+            },
+          },
+          required: ['reason'],
+        },
+      },
+      handler: async (ctx, rawArgs) => {
+        const reason = String(rawArgs.reason ?? '').trim();
+        if (!reason) {
+          return { success: false, error: 'reason is required for escalate_to_deep' };
+        }
+        const suspectedCategories = Array.isArray(rawArgs.suspectedCategories)
+          ? rawArgs.suspectedCategories.map((s) => String(s))
+          : [];
+        const focusFiles = Array.isArray(rawArgs.focusFiles)
+          ? rawArgs.focusFiles.map((s) => String(s))
+          : [];
+        ctx.onEscalate?.({ reason, suspectedCategories, focusFiles });
+        return {
+          success: true,
+          completed: true,
+          escalated: true,
+          reason,
+          suspectedCategories,
+          focusFiles,
         };
       },
     },

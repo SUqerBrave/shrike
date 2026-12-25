@@ -23,8 +23,6 @@ const FRONTIER_ROLES = new Set([
   'patch_reviewer',
 ]);
 
-const LOCAL_ROLES = new Set(['poc_verifier', 'smol']);
-
 function safeDiv(num: number, den: number): number {
   if (den <= 0 || !Number.isFinite(num) || !Number.isFinite(den)) return 0;
   return num / den;
@@ -322,7 +320,7 @@ export function aggregateMetrics(
     ledgerOutputTokens += entry.outputTokens;
     if (entry.billing === 'metered_usd') ledgerUsd += entry.estimatedUsd;
 
-    const isLocal = entry.billing === 'self_hosted' || LOCAL_ROLES.has(entry.role);
+    const isLocal = entry.billing === 'self_hosted';
     if (isLocal) {
       localTokens += tokens;
     } else if (FRONTIER_ROLES.has(entry.role) || !isLocal) {

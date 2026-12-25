@@ -23,6 +23,7 @@ import { runAgentLoop } from './agent-loop';
 import { AgentCoordinator } from './coordinator';
 import { runPatchAndBlindReviewStage } from './patch-stage';
 import { renderMarkdownReport, renderSarifReport } from './report';
+import { classifyAuditUnitTier } from './routing-tier';
 import { runDynamicVerificationStage } from './verifier';
 
 export interface AuditPipelineOptions {
@@ -45,6 +46,7 @@ export interface AuditPipelineOptions {
   readonly liveTargetUrl?: string;
   readonly sandboxFactory?: () => Promise<SandboxSession>;
   readonly enablePatch?: boolean;
+  readonly forceDeep?: boolean;
 }
 
 export interface AuditPipelineResult {
@@ -55,6 +57,11 @@ export interface AuditPipelineResult {
   readonly findings: Finding[];
   readonly unitsAudited: number;
   readonly reportPaths: Record<string, string>;
+  readonly routingSummary?: {
+    readonly deepUnits: number;
+    readonly triageUnits: number;
+    readonly escalatedUnits: number;
+  };
 }
 
 function parseSimpleBriefFile(path: string, fallbackUnits: readonly AuditUnit[]): AuditBrief {
@@ -217,12 +224,21 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
       status: 'running',
     });
 
-    // Stage 2: Parallel specialist deep audit per AuditUnit (including signal-driven SAST/SCA)
+    // Stage 2: Tiered routing & parallel specialist audit per AuditUnit
     const hasExternalSast = baseline.signals.some(
       (s) => s.scanner === 'opengrep' || s.scanner === 'ast-grep' || s.scanner === 'gitleaks',
     );
     const hasDeps = baseline.dependencies.length > 0;
-    const workerSpecs: Array<{ name: string; skills: SkillName[] }> =
+    const sastScaSkills: SkillName[] = [
+      'source_aware_sast',
+      'injection',
+      'ssrf',
+      'path_traversal',
+      'deserialization',
+      'dependency_cve',
+      'counterevidence',
+    ];
+    const deepWorkerSpecs: Array<{ name: string; skills: SkillName[] }> =
       mode === 'quick'
         ? [
             {
@@ -241,23 +257,107 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
             { name: 'business_logic_auditor', skills: ['business_logic', 'counterevidence'] },
             { name: 'authnz_auditor', skills: ['authnz', 'counterevidence'] },
             { name: 'race_condition_auditor', skills: ['race_conditions', 'counterevidence'] },
-            ...(hasExternalSast || hasDeps
-              ? [
-                  {
-                    name: 'sast_sca_auditor',
-                    skills: [
-                      'source_aware_sast',
-                      'injection',
-                      'ssrf',
-                      'path_traversal',
-                      'deserialization',
-                      'dependency_cve',
-                      'counterevidence',
-                    ] as SkillName[],
-                  },
-                ]
-              : []),
           ];
+
+    let deepUnits = 0;
+    let triageUnits = 0;
+    let escalatedUnits = 0;
+
+    const runSpecialistWorker = async (params: {
+      unit: (typeof selectedUnits)[number];
+      agentId: string;
+      agentName: string;
+      role: 'auditor_deep' | 'sast_triage';
+      skills: SkillName[];
+      prompt: string;
+      extraContext?: string;
+    }): Promise<{ escalated: boolean; reason?: string }> => {
+      coordinator.register({
+        agentId: params.agentId,
+        parentId: 'root',
+        name: params.agentName,
+        role: params.role,
+        status: 'running',
+      });
+      let escalated = false;
+      let escalationReason: string | undefined;
+      try {
+        const tools = toolBus.getToolDefinitions(params.role, false);
+        const session = await opts.router.spawnForRole(params.role, {
+          runId,
+          agentId: params.agentId,
+          systemPrompt: renderAuditorSystemPrompt({
+            skills: params.skills,
+            targetContext: [
+              `目标单元：${params.unit.unitId} (${params.unit.entry.symbol})`,
+              ...(params.extraContext ? [params.extraContext] : []),
+            ].join('\n'),
+          }),
+          allowedTools: tools.map((t) => t.name),
+          tools,
+          workspacePath: absTarget,
+          workspaceMode: 'readonly',
+        });
+
+        const loopRes = await runAgentLoop({
+          session,
+          initialInput: params.prompt,
+          toolBus,
+          toolContext: {
+            repoRoot: absTarget,
+            runStore,
+            units: baseline.units,
+            signals: baseline.signals,
+            dependencies: baseline.dependencies,
+            agentId: params.agentId,
+            agentName: params.agentName,
+            role: params.role,
+            isRoot: false,
+            router: opts.router,
+            coordinator,
+            onEscalate: (req) => {
+              escalated = true;
+              escalationReason = req.reason;
+            },
+          },
+          router: opts.router,
+          maxTurns: opts.config.budget.maxTurnsPerAgent,
+          maxBudgetUsd: opts.maxBudgetUsd ?? opts.config.budget.maxUsd,
+        });
+        await session.close();
+        coordinator.setStatus(
+          params.agentId,
+          loopRes.completed ? 'completed' : 'failed',
+          loopRes.error ?? loopRes.stopReason,
+        );
+      } catch (err) {
+        coordinator.setStatus(
+          params.agentId,
+          'failed',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+      return { escalated, reason: escalationReason };
+    };
+
+    const runDeepWorkersForUnit = async (
+      unit: (typeof selectedUnits)[number],
+      prompt: string,
+      suffix = '',
+    ): Promise<void> => {
+      await Promise.all(
+        deepWorkerSpecs.map((spec) =>
+          runSpecialistWorker({
+            unit,
+            agentId: `${unit.unitId}-${spec.name}${suffix}`,
+            agentName: `${spec.name}@${unit.unitId}${suffix}`,
+            role: 'auditor_deep',
+            skills: spec.skills,
+            prompt,
+          }),
+        ),
+      );
+    };
 
     const workerPromises: Array<Promise<void>> = [];
     for (const unit of selectedUnits) {
@@ -271,69 +371,67 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
         (s) => s.scanner !== 'shrike-indexer' && unitFiles.has(s.file),
       );
       const unitPrompt = renderAuditUnitInput(brief, unit, relatedSignals);
-      for (const spec of workerSpecs) {
-        const agentId = `${unit.unitId}-${spec.name}`;
-        const agentName = `${spec.name}@${unit.unitId}`;
-        coordinator.register({
-          agentId,
-          parentId: 'root',
-          name: agentName,
-          role: 'auditor_deep',
-          status: 'running',
-        });
+      const tierDecision = classifyAuditUnitTier(unit, relatedSignals, {
+        forceDeep: opts.forceDeep,
+      });
 
+      if (tierDecision.tier === 'triage') {
+        triageUnits += 1;
         workerPromises.push(
           (async () => {
-            try {
-              const session = await opts.router.spawnForRole('auditor_deep', {
-                runId,
-                agentId,
-                systemPrompt: renderAuditorSystemPrompt({
-                  skills: spec.skills,
-                  targetContext: `目标单元：${unit.unitId} (${unit.entry.symbol})`,
-                }),
-                allowedTools: toolBus.getToolDefinitions('auditor_deep', false).map((t) => t.name),
-                tools: toolBus.getToolDefinitions('auditor_deep', false),
-                workspacePath: absTarget,
-                workspaceMode: 'readonly',
-              });
-
-              const loopRes = await runAgentLoop({
-                session,
-                initialInput: unitPrompt,
-                toolBus,
-                toolContext: {
-                  repoRoot: absTarget,
-                  runStore,
-                  units: baseline.units,
-                  signals: baseline.signals,
-                  dependencies: baseline.dependencies,
-                  agentId,
-                  agentName,
-                  role: 'auditor_deep',
-                  isRoot: false,
-                  router: opts.router,
-                  coordinator,
-                },
-                router: opts.router,
-                maxTurns: opts.config.budget.maxTurnsPerAgent,
-                maxBudgetUsd: opts.maxBudgetUsd ?? opts.config.budget.maxUsd,
-              });
-              await session.close();
-              coordinator.setStatus(
-                agentId,
-                loopRes.completed ? 'completed' : 'failed',
-                loopRes.error ?? loopRes.stopReason,
-              );
-            } catch (err) {
-              coordinator.setStatus(
-                agentId,
-                'failed',
-                err instanceof Error ? err.message : String(err),
+            const res = await runSpecialistWorker({
+              unit,
+              agentId: `${unit.unitId}-sast_triage`,
+              agentName: `sast_triage@${unit.unitId}`,
+              role: 'sast_triage',
+              skills: sastScaSkills,
+              prompt: unitPrompt,
+              extraContext:
+                '你处于轻量分诊阶段（sast_triage）。若发现任何跨文件业务逻辑漏洞、越权/鉴权缺陷或并发竞态线索，请立即调用 escalate_to_deep 工具升级至 auditor_deep 深审。',
+            });
+            if (res.escalated) {
+              escalatedUnits += 1;
+              await runDeepWorkersForUnit(
+                unit,
+                `${unitPrompt}\n\n[Escalated from sast_triage]: ${res.reason ?? 'Suspected high-value logic/auth/concurrency flaw'}`,
+                '-esc',
               );
             }
           })(),
         );
+      } else {
+        deepUnits += 1;
+        workerPromises.push(runDeepWorkersForUnit(unit, unitPrompt));
+        if (mode !== 'quick' && (hasExternalSast || hasDeps)) {
+          const sastRole = opts.forceDeep ? 'auditor_deep' : 'sast_triage';
+          workerPromises.push(
+            (async () => {
+              const res = await runSpecialistWorker({
+                unit,
+                agentId: `${unit.unitId}-sast_sca_auditor`,
+                agentName: `sast_sca_auditor@${unit.unitId}`,
+                role: sastRole,
+                skills: sastScaSkills,
+                prompt: unitPrompt,
+                extraContext:
+                  sastRole === 'sast_triage'
+                    ? '负责分诊 SAST/SCA 静态告警与已知模式；若发现需深度跨文件语义推理的隐蔽问题，请调用 escalate_to_deep。'
+                    : undefined,
+              });
+              if (sastRole === 'sast_triage' && res.escalated) {
+                escalatedUnits += 1;
+                await runSpecialistWorker({
+                  unit,
+                  agentId: `${unit.unitId}-sast_sca_auditor-esc`,
+                  agentName: `sast_sca_auditor@${unit.unitId}-esc`,
+                  role: 'auditor_deep',
+                  skills: sastScaSkills,
+                  prompt: `${unitPrompt}\n\n[Escalated from sast_triage]: ${res.reason ?? 'Requires deep SAST/SCA reasoning'}`,
+                });
+              }
+            })(),
+          );
+        }
       }
     }
 
@@ -447,6 +545,11 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
       findings: finalFindings,
       unitsAudited: selectedUnits.length,
       reportPaths,
+      routingSummary: {
+        deepUnits,
+        triageUnits,
+        escalatedUnits,
+      },
     };
   } catch (err) {
     runStore.saveRunMetadata({

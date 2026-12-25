@@ -1,6 +1,6 @@
 # OMP 风格 LLM Model Router 与多运行时规范
 
-> 返回总览：[architecture.md](./architecture.md) · 相关配置：[config.example.yml](../config.example.yml) · 工具契约：[mcp-tools-contract.md](./mcp-tools-contract.md)
+> 返回总览：[architecture.md](./architecture.md) · 使用指南：[user-guide.md](./user-guide.md) · 相关配置：[config.example.yml](../config.example.yml) · 工具契约：[mcp-tools-contract.md](./mcp-tools-contract.md)
 
 ## 1. 设计动机
 
@@ -13,16 +13,26 @@ Shrike 借鉴 **OMP (`oh-my-pi`)** 的 `modelRoles` 抽象，将「**逻辑角�
 
 ---
 
-## 2. 逻辑角色矩阵（`modelRoles`）
+## 2. 逻辑角色矩阵（7 角色 `modelRoles`）
 
 | Role | 所属阶段与核心职责 | 推荐模型形态 | 默认 `effort` | 默认 `policyZone` |
 | :--- | :--- | :--- | :--- | :--- |
-| `brief_architect` | Stage 1：测绘源码结构，生成/修订对齐 Prompt 2 §1 的 `AuditBrief` | 强闭源长上下文模型（Claude Opus / Gemini Pro / BYOS） | `high` | `defensive_frontier` |
-| `auditor_deep` | Stage 2：跨文件业务逻辑、AuthN/AuthZ、并发竞态深审 + 反证自证（Prompt 1） | 强闭源推理模型（Claude Opus/Sonnet / GPT-5.x / Codex） | `high` | `defensive_frontier` |
+| `brief_architect` | Stage 1：测绘源码结构，生成/修订对齐 Prompt 2 §1 的 `AuditBrief` | 强闭源中档模型（Claude Sonnet / BYOS） | `medium` | `defensive_frontier` |
+| `sast_triage` | Stage 2a：常规低风险路由与外部 SAST/SCA 告警初筛分诊；遇疑难调用 `escalate_to_deep` | 自托管 Flash 模型或轻量云端快模型（Haiku） | `low` | `fast_utility` |
+| `auditor_deep` | Stage 2b：跨文件业务逻辑、AuthN/AuthZ、并发竞态深审 + 反证自证（Prompt 1） | 强闭源推理模型（Claude Opus/Sonnet / GPT-5.x / Codex） | `high` | `defensive_frontier` |
 | `poc_verifier` | Stage 3.5：隔离沙箱动态 PoC 验证、并发竞态触发与状态核验 | 自托管开源无审查模型（`local_deepseek/deepseek-flash-1214`） | `medium` | `sandbox_verifier` |
 | `patch_author` | Stage 4a：在独立 Git Worktree 编写最小安全 Patch 与回归单测 | 强闭源 Coding 模型（Codex / Claude Code BYOS） | `high` | `defensive_frontier` |
 | `patch_reviewer` | Stage 4b：`inherit_context=false` 无上下文独立盲审 Diff | **异构**强闭源模型（与 `patch_author` 尽量不同厂商，消除同源盲区） | `high` | `defensive_frontier` |
 | `smol` | 语义去重、覆盖率条目归档、前置条件聚类、超长日志摘要 | 自托管 Flash 模型或轻量级闭源快模型 | `low` | `fast_utility` |
+
+### 2.1 确定性分级门控（`classifyAuditUnitTier`）与自动升级
+
+- **直入 `auditor_deep`**：命中 `potential_unlocked_write` / `shared_state_sibling_writers` / `missing_or_unlinked_middleware`、存在共享资源兄弟写路径、深层跨文件写操作（`sinks > 0 && callees >= 2`）、命中敏感业务或鉴权路由关键词，或存在 `high`/`critical` 静态告警，或用户显式传入 `--force-deep`。
+- **先走 `sast_triage`**：常规表面单元先由低成本模型分诊；若发现隐藏业务逻辑/鉴权/竞态风险，调用 **`escalate_to_deep`** 工具即刻切换并触发 `auditor_deep` 跟进深审。
+
+### 2.2 OMP 风格交互式配置（`shrike models`）
+
+运行 `shrike init -i` 或 `shrike models`（别名 `shrike config`）即可在终端交互式配置 7 个角色的主模型、`effort`、同域 Fallback 链、Provider 端点，或一键切换 `hybrid-byos` / `direct-api` / `max-quality` / `budget-saver` 四套预设方案。每次保存前都会强制执行 `ShrikeConfigSchema` + `validatePolicyZoneIsolation()` 校验并原子落盘。
 
 ---
 
@@ -69,6 +79,7 @@ flowchart LR
 ```ts
 export type ModelRole =
   | 'brief_architect'
+  | 'sast_triage'
   | 'auditor_deep'
   | 'poc_verifier'
   | 'patch_author'

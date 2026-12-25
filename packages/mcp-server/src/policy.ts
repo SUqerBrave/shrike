@@ -51,6 +51,22 @@ export function getAllowedTools(
         'register_precondition',
         'agent_finish',
       ];
+    case 'sast_triage':
+      return [
+        'get_audit_brief',
+        ...STATIC_READ_TOOLS,
+        'list_static_signals',
+        'record_coverage',
+        'update_coverage',
+        'list_coverage',
+        'submit_finding',
+        'submit_dependency_finding',
+        'list_findings',
+        'get_finding',
+        'register_precondition',
+        'escalate_to_deep',
+        'agent_finish',
+      ];
     case 'auditor_deep':
       return [
         'get_audit_brief',
