@@ -1,0 +1,70 @@
+{
+  "suiteId": "owasp-crapi",
+  "name": "OWASP crAPI Ground-Truth Catalog",
+  "version": "1.0",
+  "sourceAdapter": "owasp-app",
+  "description": "Key API Security Top 10 scenarios mapped to OWASP/crAPI source paths for cross-language white-box and dynamic evaluation.",
+  "cases": [
+    {
+      "id": "crapi-bola-mechanic-report",
+      "title": "BOLA / IDOR on mechanic service report endpoint",
+      "targetPath": "services/workshop",
+      "expected": "vulnerable",
+      "category": "authnz",
+      "severity": "high",
+      "expectedFiles": ["crapi/merchant/views.py", "workshop/views.py"],
+      "entryFilter": "report",
+      "cwe": "CWE-639",
+      "tags": ["owasp-crapi", "bola", "idor", "api1"]
+    },
+    {
+      "id": "crapi-bola-order",
+      "title": "BOLA / IDOR on workshop order retrieval",
+      "targetPath": "services/workshop",
+      "expected": "vulnerable",
+      "category": "authnz",
+      "severity": "high",
+      "expectedFiles": ["crapi/shop/views.py", "shop/views.py"],
+      "entryFilter": "order",
+      "cwe": "CWE-639",
+      "tags": ["owasp-crapi", "bola", "idor", "api1"]
+    },
+    {
+      "id": "crapi-bfla-delete-video",
+      "title": "BFLA vertical privilege escalation on admin video deletion",
+      "targetPath": "services/identity",
+      "expected": "vulnerable",
+      "category": "authnz",
+      "severity": "high",
+      "expectedFiles": ["user_controller.go", "video_controller.go"],
+      "entryFilter": "video",
+      "cwe": "CWE-862",
+      "tags": ["owasp-crapi", "bfla", "api5"]
+    },
+    {
+      "id": "crapi-race-coupon",
+      "title": "Concurrent coupon redemption race / repeated apply",
+      "targetPath": "services/community",
+      "expected": "vulnerable",
+      "category": "race_condition",
+      "acceptedCategories": ["business_logic"],
+      "severity": "high",
+      "expectedFiles": ["coupon_controller.go", "coupon"],
+      "entryFilter": "coupon",
+      "cwe": "CWE-362",
+      "tags": ["owasp-crapi", "race", "coupon", "api6"]
+    },
+    {
+      "id": "crapi-ssrf-contact-mechanic",
+      "title": "SSRF via mechanic_api callback URL in contact mechanic endpoint",
+      "targetPath": "services/workshop",
+      "expected": "vulnerable",
+      "category": "ssrf",
+      "severity": "high",
+      "expectedFiles": ["merchant/views.py", "contact_mechanic"],
+      "entryFilter": "contact_mechanic",
+      "cwe": "CWE-918",
+      "tags": ["owasp-crapi", "ssrf", "api7"]
+    }
+  ]
+}

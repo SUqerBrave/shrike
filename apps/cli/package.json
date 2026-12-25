@@ -7,6 +7,7 @@
     "shrike": "./src/index.ts"
   },
   "dependencies": {
+    "@shrike/bench": "workspace:*",
     "@shrike/core": "workspace:*",
     "@shrike/mcp-server": "workspace:*",
     "@shrike/native": "workspace:*",

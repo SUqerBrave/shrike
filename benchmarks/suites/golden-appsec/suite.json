@@ -1,0 +1,113 @@
+{
+  "suiteId": "golden-appsec",
+  "name": "Shrike Golden AppSec Suite (Pre-fix / Post-fix Pairs)",
+  "version": "1.0",
+  "sourceAdapter": "native",
+  "description": "4 paired multi-file TypeScript scenarios (8 cases) covering TOCTOU race condition, horizontal IDOR, refund business-logic state bypass, and missing admin authorization middleware.",
+  "cases": [
+    {
+      "id": "race-coupon-vuln",
+      "title": "Coupon redemption TOCTOU race condition (pre-fix)",
+      "targetPath": "cases/race-coupon-vuln",
+      "expected": "vulnerable",
+      "category": "race_condition",
+      "severity": "high",
+      "pairId": "pair-coupon-race",
+      "expectedFiles": ["services/coupon.ts", "dao/coupon.ts"],
+      "expectedSymbols": ["redeemCoupon", "markCouponUsed"],
+      "cwe": "CWE-362",
+      "tags": ["golden", "pre-fix", "race", "toctou"]
+    },
+    {
+      "id": "race-coupon-safe",
+      "title": "Coupon redemption with transaction & row lock (post-fix)",
+      "targetPath": "cases/race-coupon-safe",
+      "expected": "safe",
+      "category": "race_condition",
+      "severity": "high",
+      "pairId": "pair-coupon-race",
+      "expectedFiles": ["services/coupon.ts", "dao/coupon.ts"],
+      "expectedSymbols": ["redeemCoupon", "markCouponUsed"],
+      "cwe": "CWE-362",
+      "tags": ["golden", "post-fix", "race", "toctou"]
+    },
+    {
+      "id": "authz-idor-vuln",
+      "title": "Order detail endpoint missing owner check / IDOR (pre-fix)",
+      "targetPath": "cases/authz-idor-vuln",
+      "expected": "vulnerable",
+      "category": "authnz",
+      "severity": "high",
+      "pairId": "pair-order-idor",
+      "expectedFiles": ["services/order.ts", "dao/order.ts"],
+      "expectedSymbols": ["getOrderDetail", "findOrderById"],
+      "cwe": "CWE-639",
+      "tags": ["golden", "pre-fix", "idor", "authz"]
+    },
+    {
+      "id": "authz-idor-safe",
+      "title": "Order detail endpoint scoped by authenticated user_id (post-fix)",
+      "targetPath": "cases/authz-idor-safe",
+      "expected": "safe",
+      "category": "authnz",
+      "severity": "high",
+      "pairId": "pair-order-idor",
+      "expectedFiles": ["services/order.ts", "dao/order.ts"],
+      "expectedSymbols": ["getOrderDetail", "findOrderByIdForUser"],
+      "cwe": "CWE-639",
+      "tags": ["golden", "post-fix", "idor", "authz"]
+    },
+    {
+      "id": "bizlogic-refund-vuln",
+      "title": "Refund workflow skips status, ownership, and amount checks (pre-fix)",
+      "targetPath": "cases/bizlogic-refund-vuln",
+      "expected": "vulnerable",
+      "category": "business_logic",
+      "severity": "high",
+      "pairId": "pair-refund-state",
+      "expectedFiles": ["services/refund.ts", "dao/order.ts"],
+      "expectedSymbols": ["processRefund", "markOrderRefunded"],
+      "cwe": "CWE-840",
+      "tags": ["golden", "pre-fix", "business-logic", "state-machine"]
+    },
+    {
+      "id": "bizlogic-refund-safe",
+      "title": "Refund workflow enforces owner, paid status, bounds, and atomic transition (post-fix)",
+      "targetPath": "cases/bizlogic-refund-safe",
+      "expected": "safe",
+      "category": "business_logic",
+      "severity": "high",
+      "pairId": "pair-refund-state",
+      "expectedFiles": ["services/refund.ts", "dao/order.ts"],
+      "expectedSymbols": ["processRefund", "markOrderRefunded"],
+      "cwe": "CWE-840",
+      "tags": ["golden", "post-fix", "business-logic", "state-machine"]
+    },
+    {
+      "id": "authz-admin-bypass-vuln",
+      "title": "Admin role mutation route missing auth/admin middleware (pre-fix)",
+      "targetPath": "cases/authz-admin-bypass-vuln",
+      "expected": "vulnerable",
+      "category": "authnz",
+      "severity": "high",
+      "pairId": "pair-admin-bfla",
+      "expectedFiles": ["routes/admin.ts", "services/user.ts"],
+      "expectedSymbols": ["updateUserRole"],
+      "cwe": "CWE-862",
+      "tags": ["golden", "pre-fix", "bfla", "authz"]
+    },
+    {
+      "id": "authz-admin-bypass-safe",
+      "title": "Admin role mutation route protected by jwtAuth and requireAdmin (post-fix)",
+      "targetPath": "cases/authz-admin-bypass-safe",
+      "expected": "safe",
+      "category": "authnz",
+      "severity": "high",
+      "pairId": "pair-admin-bfla",
+      "expectedFiles": ["routes/admin.ts", "middleware/auth.ts"],
+      "expectedSymbols": ["requireAdmin", "updateUserRole"],
+      "cwe": "CWE-862",
+      "tags": ["golden", "post-fix", "bfla", "authz"]
+    }
+  ]
+}

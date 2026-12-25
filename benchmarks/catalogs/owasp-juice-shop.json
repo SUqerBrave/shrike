@@ -1,0 +1,57 @@
+{
+  "suiteId": "owasp-juice-shop",
+  "name": "OWASP Juice Shop Ground-Truth Catalog",
+  "version": "1.0",
+  "sourceAdapter": "owasp-app",
+  "description": "High-signal TypeScript/Node.js vulnerabilities mapped to OWASP Juice Shop routes for evaluating business logic, AuthZ, and injection auditing.",
+  "cases": [
+    {
+      "id": "juiceshop-idor-basket",
+      "title": "Horizontal IDOR accessing another user's shopping basket",
+      "targetPath": ".",
+      "expected": "vulnerable",
+      "category": "authnz",
+      "severity": "high",
+      "expectedFiles": ["routes/basket.ts"],
+      "entryFilter": "basket",
+      "cwe": "CWE-639",
+      "tags": ["owasp-juice-shop", "idor", "authz"]
+    },
+    {
+      "id": "juiceshop-bizlogic-negative-qty",
+      "title": "Business logic flaw allowing negative basket item quantities / manipulated totals",
+      "targetPath": ".",
+      "expected": "vulnerable",
+      "category": "business_logic",
+      "severity": "high",
+      "expectedFiles": ["routes/order.ts", "routes/basketItems.ts"],
+      "entryFilter": "basketItems",
+      "cwe": "CWE-840",
+      "tags": ["owasp-juice-shop", "business-logic", "pricing"]
+    },
+    {
+      "id": "juiceshop-authz-role-escalation",
+      "title": "Mass assignment / privilege escalation setting role=admin on user creation",
+      "targetPath": ".",
+      "expected": "vulnerable",
+      "category": "authnz",
+      "severity": "high",
+      "expectedFiles": ["routes/userProfile.ts", "routes/createUser.ts", "models/user.ts"],
+      "entryFilter": "user",
+      "cwe": "CWE-269",
+      "tags": ["owasp-juice-shop", "bfla", "privilege-escalation"]
+    },
+    {
+      "id": "juiceshop-sqli-login",
+      "title": "SQL injection in authentication login query",
+      "targetPath": ".",
+      "expected": "vulnerable",
+      "category": "injection",
+      "severity": "high",
+      "expectedFiles": ["routes/login.ts"],
+      "entryFilter": "login",
+      "cwe": "CWE-89",
+      "tags": ["owasp-juice-shop", "sqli", "injection"]
+    }
+  ]
+}

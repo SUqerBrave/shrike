@@ -19,6 +19,7 @@
         "shrike": "./src/index.ts",
       },
       "dependencies": {
+        "@shrike/bench": "workspace:*",
         "@shrike/core": "workspace:*",
         "@shrike/mcp-server": "workspace:*",
         "@shrike/native": "workspace:*",
@@ -28,6 +29,18 @@
         "@shrike/static-engine": "workspace:*",
         "@shrike/store": "workspace:*",
         "@shrike/worktree": "workspace:*",
+      },
+    },
+    "packages/bench": {
+      "name": "@shrike/bench",
+      "version": "0.1.0",
+      "dependencies": {
+        "@shrike/core": "workspace:*",
+        "@shrike/router": "workspace:*",
+        "@shrike/schema": "workspace:*",
+        "@shrike/static-engine": "workspace:*",
+        "@shrike/store": "workspace:*",
+        "zod": "^3.24.2",
       },
     },
     "packages/core": {
@@ -118,6 +131,8 @@
     },
   },
   "packages": {
+    "@shrike/bench": ["@shrike/bench@workspace:packages/bench"],
+
     "@shrike/cli": ["@shrike/cli@workspace:apps/cli"],
 
     "@shrike/core": ["@shrike/core@workspace:packages/core"],

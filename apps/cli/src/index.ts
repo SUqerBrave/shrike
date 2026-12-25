@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { runAuditCommand } from './commands/audit';
+import { runBenchCommand } from './commands/bench';
 import { runBriefCommand } from './commands/brief';
 import { runConfirmCommand } from './commands/confirm';
 import { runDoctor } from './commands/doctor';
@@ -17,6 +18,7 @@ Usage:
   shrike router test [--config <path>] [--role <name>] [--live] [--json]
   shrike brief <target-path> [--out <file>] [--config <path>] [--offline]
   shrike audit -t <target-path> [-t <live-url>] [--brief <file>] [--entry <spec>] [--scope auto|diff|full] [--mode quick|standard|deep] [--verify auto|dynamic|static-only] [--patch] [-n] [--fail-on high|medium] [--format md,json,sarif]
+  shrike bench list|run|import|compare [options]
   shrike confirm <run-id> [--runs-dir <dir>] [--set <id>=protected|unprotected[:evidence]]
   shrike resume [run-id] [--runs-dir <dir>] [--verify auto|dynamic|static-only] [--patch]
   shrike patch list <run-id> [--runs-dir <dir>] [--status approved|withheld]
@@ -45,6 +47,8 @@ async function main(): Promise<number> {
       return await runBriefCommand(args.slice(1));
     case 'audit':
       return await runAuditCommand(args.slice(1));
+    case 'bench':
+      return await runBenchCommand(args.slice(1));
     case 'confirm':
       return await runConfirmCommand(args.slice(1));
     case 'resume':
