@@ -2,8 +2,10 @@ import { ToolBus } from '@shrike/mcp-server';
 import { VerifierUnavailableError, type ModelRouter } from '@shrike/router';
 import {
   ShrikeProxyClient,
+  detectProjectRuntime,
   rewriteTargetUrlForSandbox,
   type DeferredSandboxSession,
+  type InSandboxBootHint,
   type SandboxSession,
 } from '@shrike/sandbox';
 import {
@@ -152,14 +154,13 @@ export async function runDynamicVerificationStage(opts: {
   mode: VerificationMode;
   targetBaseUrl?: string;
 }): Promise<{ verified: number; ruledOut: number; staticOnly: number }> {
-  const includeNeedsConfirm = opts.mode === 'live_target' || opts.mode === 'container_boot';
   const candidates = opts.runStore
     .listFindings()
     .filter(
       (f) =>
         f.state === 'StaticConfirmed' ||
         f.state === 'QueuedForPoC' ||
-        (includeNeedsConfirm && f.state === 'NeedsConfirmation'),
+        f.state === 'NeedsConfirmation',
     );
 
   let verified = 0;
@@ -237,22 +238,47 @@ export async function runDynamicVerificationStage(opts: {
         opts.runStore.saveVerificationTicket(ticket);
       }
 
+      const bootHint: InSandboxBootHint | undefined = !ticket.targetBaseUrl
+        ? detectProjectRuntime(opts.repoRoot)
+        : undefined;
+
+      const selfBootLines = bootHint
+        ? [
+            '',
+            'In-Sandbox Service Self-Boot (no Dockerfile / external URL — Strix mode):',
+            `- Detected stack: ${bootHint.stack}${bootHint.entrypoint ? ` (entry: ${bootHint.entrypoint})` : ''}`,
+            `- Writable copy dir: ${bootHint.workAppDir} (NEVER write into read-only /workspace/repo)`,
+            `- Suggested port: ${bootHint.suggestedPort}`,
+            '- Step A (reuse first): Check if a server is already listening (`curl -fsS http://127.0.0.1:' +
+              bootHint.suggestedPort +
+              '/health || ss -tln | grep ' +
+              bootHint.suggestedPort +
+              '`). Reuse it instead of starting a duplicate.',
+            '- Step B (start detached): If not running, copy once & start in background using `setsid ... </dev/null >/tmp/target-app.log 2>&1 &`, then poll until listening (inspect /tmp/target-app.log on failure).',
+            '  Suggested commands:',
+            ...bootHint.suggestedCommands.map((c) => `    ${c}`),
+            `- Step C (proxy loopback recording): NO_PROXY includes 127.0.0.1, so force curl through shrike-proxy using \`curl --proxy http://127.0.0.1:48080 --noproxy "" -sS -i http://127.0.0.1:${bootHint.suggestedPort}/...\`. For race_condition, call \`run_race_burst(host="127.0.0.1", port=${bootHint.suggestedPort}, method=..., path=..., headers=..., body=..., concurrency=10-20)\` directly.`,
+            '- Step D (fallback for pure libraries): If no HTTP entrypoint exists or cannot boot, write and execute an isolated harness/concurrency test script in /workspace/work calling target functions directly.',
+          ]
+        : [];
+
       const session = await opts.router.spawnForRole('poc_verifier', {
         runId: opts.runId,
         agentId,
         systemPrompt: [
           'You are an isolated sandbox dynamic verification agent operating inside shrike-sandbox.',
-          'Your job is to verify the assigned VerificationTicket against the live/booted target service using real HTTP traffic recorded by shrike-proxy, then call submit_verification_result.',
+          'Your job is to verify the assigned VerificationTicket against the target service (live/booted or self-started inside this sandbox) using real HTTP traffic recorded by shrike-proxy, then call submit_verification_result.',
           'Environment:',
           '- Source repo is mounted read-only at /workspace/repo.',
           '- Writable scratch dir is /workspace/work.',
           '- http_proxy/https_proxy (http://127.0.0.1:48080) is pre-configured for curl, python3, and node inside sandbox_exec.',
           'Procedure:',
           '1. Inspect /workspace/repo (e.g. via sandbox_exec ls/cat) if needed to confirm exact routes, auth headers, payload schema, and any state/health endpoints.',
-          '2. Send real HTTP verification requests through the proxy via sandbox_exec (curl -sS -i ...) or proxy_replay.',
-          '3. For race_condition tickets, use run_race_burst with host, port, a valid HTTP/1.1 rawHttpRequest (headers ending in \\r\\n\\r\\n with Content-Length matching the body), and concurrency (e.g. 10-20).',
+          '2. If targetBaseUrl is set, send real HTTP verification requests through the proxy via sandbox_exec (curl -sS -i ...) or proxy_replay. If targetBaseUrl is unset, follow the In-Sandbox Service Self-Boot instructions below.',
+          '3. For race_condition tickets, use run_race_burst with host, port, structured fields (method, path, headers, body) or valid HTTP/1.1 rawHttpRequest, and concurrency (e.g. 10-20).',
           '4. Call proxy_list_requests to obtain real exchangeIds. NEVER fabricate exchangeIds.',
           '5. Call submit_verification_result with outcome ("verified_reproducible" | "blocked_by_control" | "env_blocked"), modeUsed, real exchangeIds, summaryForFrontier, stateDiffSummary (if observed), and regressionAssertion.',
+          ...selfBootLines,
         ].join('\n'),
         allowedTools: opts.toolBus.getToolDefinitions('poc_verifier', false).map((t) => t.name),
         tools: opts.toolBus.getToolDefinitions('poc_verifier', false),

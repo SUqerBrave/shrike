@@ -148,6 +148,15 @@ RUN rm -rf /usr/share/doc/* /usr/share/doc-base/* /usr/share/man/* \
 COPY containers/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
 
+# Strix-style in-sandbox self-boot support: Bun runtime + lightweight net/proc utils
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      iproute2 \
+      procps \
+      unzip \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash \
+    && chmod 0755 /usr/local/bin/bun
+
 USER shrike
 WORKDIR /workspace/work
 

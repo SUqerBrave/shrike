@@ -98,7 +98,7 @@ Shrike 支持按目标环境自动选择验证模式（`--verify auto`），确�
 | :--- | :--- | :--- | :--- |
 | **`live_target`** | 传参包含授权测试 URL（`-t https://staging.internal`） | 沙箱通过 `shrike-proxy` 直连活靶，结合 `--openapi` 与测试凭据（User A / User B / Admin） | 多角色对比测 IDOR/越权、状态机跳步重放、`run_race_burst` 并发核销、可选 `agent-browser` SPA 流验证 |
 | **`container_boot`** | 无外部活靶，但仓库内包含可识别的 `Dockerfile` / `docker-compose.yml` 或启动脚本 | 沙箱内隔离拉起目标服务及临时依赖（SQLite / Postgres / Redis），种子化多角色测试账号 | 端到端 HTTP 验证 + 数据库事务前后状态 Diff |
-| **`harness_test`** | 纯内部模块、类库或强依赖外部微服务导致无法起完整应用 | `poc_verifier` 在 `/workspace/work` 下针对目标调用链生成**隔离集成/并发测试脚本**（如 Jest/Vitest `Promise.all`、Go `sync.WaitGroup`、Pytest `asyncio.gather` + 内存/测试 DB） | 真实调用被审函数/路由 Handler，断言不变量（如余额 ≥ 0、同一券仅核销一次、越权返回 403）是否被打破 |
+| **`harness_test`** | 无外部活靶且无 `Dockerfile`/`docker-compose.yml` 的仓库 | 保持 `/workspace/repo:ro` 只读，先复制一份到 `/workspace/work/app`：**若为 Node/Bun/TS/Python/PHP 服务，直接在沙箱内以 `setsid` 后台自启动（Strix 模式）并通过 `--proxy http://127.0.0.1:48080 --noproxy ""` 与 `run_race_burst` 实锤**；若为纯类库则写隔离集成/并发测试脚本 | 端到端 HTTP 验证 + 并发竞态实锤 + 不变量断言 |
 
 ### `--verify auto` 自动决策与降级顺序
 1. 存在 `-t http(s)://...` 且目标健康检查可达 → 选择 `live_target`。

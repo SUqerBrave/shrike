@@ -6,6 +6,7 @@ import { loadBenchmarkSuite } from '../packages/bench/src';
 import { classifyAuditUnitTier } from '../packages/core/src';
 import { ToolBus, buildNormalizedRaceRequest } from '../packages/mcp-server/src';
 import {
+  detectProjectRuntime,
   detectTargetBootManifest,
   parseDockerPortLines,
   rewriteTargetUrlForSandbox,
@@ -243,5 +244,51 @@ describe('E2E optimization regressions', () => {
     const hasAstGrep = Boolean(Bun.which('ast-grep') ?? Bun.which('sg'));
     const defs = bus.getToolDefinitions('auditor_deep', false).map((d) => d.name);
     expect(defs.includes('ast_query')).toBe(hasAstGrep);
+  });
+
+  test('detectProjectRuntime recognizes bun_ts, node_js, python (fastapi/flask), php, and unknown', () => {
+    const mk = () => mkdtempSync(join(tmpdir(), 'shrike-rt-detect-'));
+
+    const bunDir = mk();
+    const nodeDir = mk();
+    const fastApiDir = mk();
+    const flaskDir = mk();
+    const phpDir = mk();
+    const emptyDir = mk();
+
+    try {
+      writeFileSync(join(bunDir, 'server.ts'), 'Bun.serve({ port: 3000, fetch: () => new Response("ok") });\n');
+      const bunHint = detectProjectRuntime(bunDir);
+      expect(bunHint.stack).toBe('bun_ts');
+      expect(bunHint.entrypoint).toBe('server.ts');
+      expect(bunHint.suggestedCommands.some((c) => c.includes('setsid bun run server.ts'))).toBe(true);
+
+      writeFileSync(join(nodeDir, 'package.json'), JSON.stringify({ scripts: { start: 'node index.js' }, dependencies: { express: '^4.0.0' } }));
+      const nodeHint = detectProjectRuntime(nodeDir);
+      expect(nodeHint.stack).toBe('node_js');
+      expect(nodeHint.suggestedCommands.some((c) => c.includes('npm install'))).toBe(true);
+      expect(nodeHint.suggestedCommands.some((c) => c.includes('setsid npm start'))).toBe(true);
+
+      writeFileSync(join(fastApiDir, 'requirements.txt'), 'fastapi\nuvicorn\n');
+      writeFileSync(join(fastApiDir, 'main.py'), 'from fastapi import FastAPI\napp = FastAPI()\n');
+      const fastApiHint = detectProjectRuntime(fastApiDir);
+      expect(fastApiHint.stack).toBe('python');
+      expect(fastApiHint.suggestedCommands.some((c) => c.includes('uvicorn main:app'))).toBe(true);
+
+      writeFileSync(join(flaskDir, 'requirements.txt'), 'flask\n');
+      writeFileSync(join(flaskDir, 'app.py'), 'from flask import Flask\napp = Flask(__name__)\n');
+      const flaskHint = detectProjectRuntime(flaskDir);
+      expect(flaskHint.stack).toBe('python');
+      expect(flaskHint.suggestedCommands.some((c) => c.includes('flask run'))).toBe(true);
+
+      writeFileSync(join(phpDir, 'index.php'), '<?php echo "ok";\n');
+      expect(detectProjectRuntime(phpDir).stack).toBe('php');
+
+      expect(detectProjectRuntime(emptyDir).stack).toBe('unknown');
+    } finally {
+      for (const d of [bunDir, nodeDir, fastApiDir, flaskDir, phpDir, emptyDir]) {
+        rmSync(d, { recursive: true, force: true });
+      }
+    }
   });
 });
