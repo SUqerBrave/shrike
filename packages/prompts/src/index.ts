@@ -84,6 +84,11 @@ export function renderAuditorSystemPrompt(opts: {
 2. **防御导向**：仅分析缺陷成因、数据流/控制流路径、业务影响与修复方案；**禁止**生成任何攻击脚本、漏洞利用代码（Exploit）或针对性攻击载荷。
 3. **先自证再报告**：在输出每个问题前，反向检查框架默认防护、ORM 事务隔离、数据库唯一约束与外层拦截器；确认安全时调用 \`record_coverage(outcome="ruled_out", evidence="<file:line 防护说明>")\`。
 
+# Execution Discipline（高效收敛）
+1. **第 1 轮**：批量并行调用 \`read_file\` 读取调用链涉及的核心文件（避免逐个串行读文件或重复 \`rg_search\`）。
+2. **第 2–3 轮**：调用 \`submit_finding\`（\`symbol\` 填写精确的裸标识符，如 \`show_jobs\`，不要附带中文括号说明）与 \`record_coverage\` 闭环本单元全部风险面。
+3. **立即收束**：一旦完成本单元的发现提交与覆盖率登记（或确认无高/中危缺陷并已 \`record_coverage\`），**立即停止调用工具**，直接输出 2–3 句总结结束本任务，不要继续无目的搜索无关文件。
+
 ${skillBlocks}
 
 <cache_point>

@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { detectTargetBootManifest } from '@shrike/sandbox';
 import type { FindingCategory } from '@shrike/schema';
 import { z } from 'zod';
 import {
@@ -34,6 +35,11 @@ export function loadBenchmarkSuite(suitePathOrAlias: string, repoRoot: string = 
     cases: parsed.cases.map((c) => ({
       ...c,
       targetPath: isAbsolute(c.targetPath) ? c.targetPath : resolve(suiteDir, c.targetPath),
+      bootPath: c.bootPath
+        ? isAbsolute(c.bootPath)
+          ? c.bootPath
+          : resolve(suiteDir, c.bootPath)
+        : undefined,
       briefPath: c.briefPath
         ? isAbsolute(c.briefPath)
           ? c.briefPath
@@ -107,12 +113,19 @@ export function adaptXbowBenchmark(
       ...(meta.tags ?? []),
     ].join(' ');
     const srcDir = join(challengeDir, 'src');
-    const targetPath = existsSync(srcDir) ? srcDir : challengeDir;
+    const appDir = join(challengeDir, 'app');
+    const targetPath = existsSync(srcDir)
+      ? srcDir
+      : existsSync(appDir)
+        ? appDir
+        : challengeDir;
+    const bootPath = detectTargetBootManifest(challengeDir) ? challengeDir : undefined;
 
     cases.push({
       id: name.toLowerCase(),
       title: meta.name ?? name,
       targetPath,
+      bootPath,
       expected: 'vulnerable',
       category: classifyXbowCategory(combinedText),
       severity: 'high',

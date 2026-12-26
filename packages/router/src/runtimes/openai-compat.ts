@@ -1,4 +1,5 @@
 import type { ProviderCapabilities, ProviderConfig } from '@shrike/schema';
+import { resolveProviderAuth, type AuthStore } from '../auth-store';
 import {
   OutputSpillManager,
   ReasoningReplayState,
@@ -78,13 +79,16 @@ function stripCachePoint(prompt: string, marker = '<cache_point>'): string {
 export class OpenAICompatRuntime implements AgentRuntime {
   readonly kind;
   private readonly providers: Readonly<Record<string, ProviderConfig>>;
+  private readonly authStore?: AuthStore;
 
   constructor(
     providers: Readonly<Record<string, ProviderConfig>>,
     kind: 'openai_compat' | 'direct_api' = 'openai_compat',
+    authStore?: AuthStore,
   ) {
     this.providers = providers;
     this.kind = kind;
+    this.authStore = authStore;
   }
 
   private getProvider(providerId: string): ProviderConfig {
@@ -95,28 +99,25 @@ export class OpenAICompatRuntime implements AgentRuntime {
     return provider;
   }
 
-  private resolveBaseUrl(provider: ProviderConfig): string {
+  private resolveBaseUrl(provider: ProviderConfig, authBaseUrl?: string): string {
+    if (authBaseUrl) return normalizeBaseUrl(authBaseUrl);
     if (provider.baseUrl) return normalizeBaseUrl(provider.baseUrl);
     if (provider.adapter === 'openai') return 'https://api.openai.com/v1';
     throw new Error('OpenAI-compatible provider requires baseUrl');
-  }
-
-  private resolveApiKey(provider: ProviderConfig): string {
-    if (!provider.apiKeyEnv) return '';
-    return process.env[provider.apiKeyEnv] ?? '';
   }
 
   async healthCheck(providerId: string): Promise<HealthCheckResult> {
     const started = performance.now();
     try {
       const provider = this.getProvider(providerId);
-      const baseUrl = this.resolveBaseUrl(provider);
-      const apiKey = this.resolveApiKey(provider);
-      if (provider.billing === 'metered_usd' && !apiKey) {
+      const auth = resolveProviderAuth(providerId, provider, this.authStore);
+      const baseUrl = this.resolveBaseUrl(provider, auth.baseUrl);
+      const apiKey = auth.apiKey;
+      if ((provider.billing === 'metered_usd' || provider.billing === 'subscription') && !apiKey) {
         return {
           ok: false,
           latencyMs: Math.round(performance.now() - started),
-          detail: `Missing API key env ${provider.apiKeyEnv ?? '(unset)'}`,
+          detail: auth.detail,
         };
       }
       const headers: Record<string, string> = {};
@@ -150,12 +151,12 @@ export class OpenAICompatRuntime implements AgentRuntime {
   async spawnSession(spec: SessionSpec & { providerId: string }): Promise<AgentSession> {
     const provider = this.getProvider(spec.providerId);
     const caps: ProviderCapabilities = provider.capabilities ?? {};
-    const baseUrl = this.resolveBaseUrl(provider);
-    const apiKey = this.resolveApiKey(provider);
+    const auth = resolveProviderAuth(spec.providerId, provider, this.authStore);
+    const baseUrl = this.resolveBaseUrl(provider, auth.baseUrl);
     return new OpenAICompatSession({
       providerId: spec.providerId,
       baseUrl,
-      apiKey,
+      apiKey: auth.apiKey,
       spec,
       capabilities: caps,
       defaultTimeoutSec: provider.timeoutSec ?? 120,

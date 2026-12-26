@@ -2,6 +2,11 @@ import { mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { runAuditPipeline } from '@shrike/core';
 import type { CostLedgerEntry, ModelRouter } from '@shrike/router';
+import {
+  TargetContainerRunner,
+  detectTargetBootManifest,
+  type TargetContainerSession,
+} from '@shrike/sandbox';
 import type {
   FindingCategory,
   FindingSeverity,
@@ -229,39 +234,59 @@ export async function runBenchmarkSuite(
           (opts.outDir
             ? join(resolve(opts.outDir), 'audit-runs')
             : join(resolve(opts.config.reporting.runsDir), benchRunId));
-        const pipelineRes = await runAuditPipeline({
-          targetPath: benchCase.targetPath,
-          config: opts.config,
-          router,
-          runsDir,
-          runId: `${benchRunId}-${benchCase.id}`,
-          briefPath: benchCase.briefPath,
-          entryFilter: benchCase.entryFilter,
-          mode: opts.mode ?? 'deep',
-          verifyMode: opts.verifyMode ?? 'static-only',
-          maxBudgetUsd: opts.maxBudgetUsd,
-          liveTargetUrl: benchCase.liveTargetUrl,
-          enablePatch: opts.enablePatch,
-          nonInteractive: true,
-        });
+        const verifyMode = opts.verifyMode ?? 'static-only';
+        let bootedTarget: TargetContainerSession | null = null;
+        let effectiveLiveUrl = benchCase.liveTargetUrl;
+        const bootRoot = benchCase.bootPath ?? benchCase.targetPath;
 
-        let verifications: VerificationResult[] = [];
-        let patchReviews: PatchReview[] = [];
         try {
-          const store = RunStore.openExisting(runsDir, pipelineRes.runId);
-          verifications = store.listVerifications();
-          patchReviews = store.listPatchReviews();
-          store.close();
-        } catch {
-          // Optional auxiliary metadata
-        }
+          if (!effectiveLiveUrl && verifyMode !== 'static-only' && detectTargetBootManifest(bootRoot)) {
+            bootedTarget = await TargetContainerRunner.start({
+              runId: `${benchRunId}-${benchCase.id}`,
+              bootRoot,
+              healthPath: benchCase.healthPath,
+            });
+            effectiveLiveUrl = bootedTarget.hostUrl;
+          }
 
-        execOut = {
-          findings: toObservedFindings(pipelineRes.findings, verifications, patchReviews),
-          unitsAudited: pipelineRes.unitsAudited,
-          ledgerEntries: router.ledger.snapshot(),
-          runId: pipelineRes.runId,
-        };
+          const pipelineRes = await runAuditPipeline({
+            targetPath: benchCase.targetPath,
+            config: opts.config,
+            router,
+            runsDir,
+            runId: `${benchRunId}-${benchCase.id}`,
+            briefPath: benchCase.briefPath,
+            entryFilter: benchCase.entryFilter,
+            mode: opts.mode ?? 'deep',
+            verifyMode,
+            maxBudgetUsd: opts.maxBudgetUsd,
+            liveTargetUrl: effectiveLiveUrl,
+            enablePatch: opts.enablePatch,
+            nonInteractive: true,
+          });
+
+          let verifications: VerificationResult[] = [];
+          let patchReviews: PatchReview[] = [];
+          try {
+            const store = RunStore.openExisting(runsDir, pipelineRes.runId);
+            verifications = store.listVerifications();
+            patchReviews = store.listPatchReviews();
+            store.close();
+          } catch {
+            // Optional auxiliary metadata
+          }
+
+          execOut = {
+            findings: toObservedFindings(pipelineRes.findings, verifications, patchReviews),
+            unitsAudited: pipelineRes.unitsAudited,
+            ledgerEntries: router.ledger.snapshot(),
+            runId: pipelineRes.runId,
+          };
+        } finally {
+          if (bootedTarget) {
+            await bootedTarget.teardown();
+          }
+        }
       } else {
         throw new Error(`engine="custom" requires caseExecutor`);
       }

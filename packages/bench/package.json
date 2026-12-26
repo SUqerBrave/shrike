@@ -9,6 +9,7 @@
   "dependencies": {
     "@shrike/core": "workspace:*",
     "@shrike/router": "workspace:*",
+    "@shrike/sandbox": "workspace:*",
     "@shrike/schema": "workspace:*",
     "@shrike/static-engine": "workspace:*",
     "@shrike/store": "workspace:*",

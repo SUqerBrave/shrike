@@ -5,7 +5,7 @@ FROM rust:1.85-bookworm AS rust-builder
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock* ./
-COPY crates/shrike-proxy ./crates/shrike-proxy
+COPY crates ./crates
 
 # Build only shrike-proxy inside the sandbox image (indexer/guard run on host)
 RUN cargo build --release --package shrike-proxy

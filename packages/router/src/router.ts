@@ -10,6 +10,7 @@ import {
   type ProviderConfig,
   type ShrikeConfig,
 } from '@shrike/schema';
+import type { AuthStore } from './auth-store';
 import { AnthropicApiRuntime } from './runtimes/anthropic-api';
 import { HarnessRuntime } from './runtimes/harness';
 import { OpenAICompatRuntime } from './runtimes/openai-compat';
@@ -103,13 +104,17 @@ export class ModelRouter {
   readonly ledger = new CostLedger();
   private readonly runtimes: Map<string, AgentRuntime>;
 
-  constructor(config: ShrikeConfig, customRuntimes?: Readonly<Record<string, AgentRuntime>>) {
+  constructor(
+    config: ShrikeConfig,
+    customRuntimes?: Readonly<Record<string, AgentRuntime>>,
+    opts?: { authStore?: AuthStore },
+  ) {
     validatePolicyZoneIsolation(config);
     this.config = config;
     this.runtimes = new Map<string, AgentRuntime>([
-      ['openai_compat', new OpenAICompatRuntime(config.providers, 'openai_compat')],
-      ['direct_api:openai', new OpenAICompatRuntime(config.providers, 'direct_api')],
-      ['direct_api:anthropic', new AnthropicApiRuntime(config.providers)],
+      ['openai_compat', new OpenAICompatRuntime(config.providers, 'openai_compat', opts?.authStore)],
+      ['direct_api:openai', new OpenAICompatRuntime(config.providers, 'direct_api', opts?.authStore)],
+      ['direct_api:anthropic', new AnthropicApiRuntime(config.providers, opts?.authStore)],
       ['harness_acp', new HarnessRuntime(config.providers, 'harness_acp')],
       ['harness_jsonrpc', new HarnessRuntime(config.providers, 'harness_jsonrpc')],
     ]);

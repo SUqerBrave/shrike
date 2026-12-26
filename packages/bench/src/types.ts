@@ -32,6 +32,8 @@ export const BenchmarkCaseSchema = z.object({
   briefPath: z.string().optional(),
   entryFilter: z.string().optional(),
   liveTargetUrl: z.string().optional(),
+  bootPath: z.string().optional(),
+  healthPath: z.string().optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
 });
 export type BenchmarkCase = z.infer<typeof BenchmarkCaseSchema>;

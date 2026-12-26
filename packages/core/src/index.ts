@@ -1,3 +1,4 @@
+export * from './events';
 export * from './coordinator';
 export * from './agent-loop';
 export * from './report';

@@ -2,11 +2,12 @@
 
 CLI-First 的防御性白盒代码审计与动态验证框架（TypeScript Control Plane + Rust 加速层 + OMP 风格多模型路由）。
 
-> **新手请先阅读：[完整使用指南 (docs/user-guide.md)](./docs/user-guide.md)** — 包含 `shrike models` 交互式配置、7 角色路由与预设方案、完整审计工作流及评测 Harness 说明。
+> **新手请先阅读：[完整使用指南 (docs/user-guide.md)](./docs/user-guide.md)** · **全屏交互界面：[TUI 与 WebUI 路线 (docs/tui-and-webui.md)](./docs/tui-and-webui.md)**
 
 ## 设计文档
 
 - [docs/user-guide.md](./docs/user-guide.md) — 安装、交互式配置（`shrike models`）、常见模型接入与实战流程
+- [docs/tui-and-webui.md](./docs/tui-and-webui.md) — Strix + OMP 风格全屏 TUI、事件总线与后续 WebUI 路线
 - [docs/architecture.md](./docs/architecture.md) — 总体架构、6 阶段流水线、状态机、落盘契约与 CLI 规范
 - [docs/model-router.md](./docs/model-router.md) — OMP 风格 7 角色 `modelRoles`、`policyZone` 硬隔离与 DeepSeek `TurnGuard`
 - [docs/sandbox-protocol.md](./docs/sandbox-protocol.md) — Strix vs Shannon 沙箱对比、容器三阶段双层构建、`shrike-proxy` 与三模验证

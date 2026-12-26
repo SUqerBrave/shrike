@@ -311,11 +311,11 @@ describe('Config writer, presets, and OMP-style interactive shrike models CLI', 
     }
   });
 
-  test('runModelsInteractive edits role, rejects cross-zone choice, applies preset, and saves YAML', async () => {
+  test('runModelsInteractive allows cross-zone poc_verifier with advisory, edits role, and saves YAML', async () => {
     const dir = makeTempDir('shrike-models-int-');
     const cfgPath = join(dir, 'config.yml');
     const answers = [
-      // Try cross-zone on poc_verifier (role 4) -> should reject
+      // Cross-zone pick on poc_verifier (role 4) -> auto-aliases to _sandbox and prints advisory
       '4',
       'anthropic_api/claude-sonnet-4.5',
       'medium',
@@ -338,12 +338,12 @@ describe('Config writer, presets, and OMP-style interactive shrike models CLI', 
     });
     expect(code).toBe(0);
     expect(existsSync(cfgPath)).toBe(true);
-    expect(outputs.some((l) => l.includes('PolicyZone violation rejected'))).toBe(true);
+    expect(outputs.some((l) => l.includes('建议使用自部署或无审查模型'))).toBe(true);
 
     const saved = loadConfigFromYamlString(readFileSync(cfgPath, 'utf8'));
     expect(saved.modelRoles.sast_triage?.primary).toBe('anthropic_utility/claude-haiku-4.5');
     expect(saved.modelRoles.sast_triage?.effort).toBe('medium');
-    expect(saved.modelRoles.poc_verifier?.primary).toBe('local_deepseek/deepseek-flash-1214');
+    expect(saved.modelRoles.poc_verifier?.primary).toBe('anthropic_api_sandbox/claude-sonnet-4.5');
   });
 
   test('CLI non-interactive shrike models list/set/preset/provider set and cross-zone rejection', async () => {

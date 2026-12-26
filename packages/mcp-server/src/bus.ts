@@ -5,15 +5,21 @@ import { createBuiltinTools, type RegisteredTool, type ToolContext } from './too
 
 export class ToolBus {
   private readonly tools: Record<string, RegisteredTool>;
+  private readonly customToolNames: Set<string>;
 
   constructor(customTools?: Record<string, RegisteredTool>) {
+    this.customToolNames = new Set(Object.keys(customTools ?? {}));
     this.tools = { ...createBuiltinTools(), ...(customTools ?? {}) };
   }
 
   getToolDefinitions(role: ModelRole, isRoot = false): ToolDefinition[] {
     const allowed = new Set(getAllowedTools(role, { isRoot }));
+    const hasAstGrep = Boolean(Bun.which('ast-grep') ?? Bun.which('sg'));
     const defs: ToolDefinition[] = [];
     for (const [name, tool] of Object.entries(this.tools)) {
+      if (name === 'ast_query' && !hasAstGrep && !this.customToolNames.has('ast_query')) {
+        continue;
+      }
       if (allowed.has(name)) {
         defs.push(tool.definition);
       }

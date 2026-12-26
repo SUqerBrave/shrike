@@ -1,5 +1,7 @@
 import type { ToolBus, ToolContext } from '@shrike/mcp-server';
 import type { AgentInputMessage, AgentSession, ModelRouter, ToolCallPayload } from '@shrike/router';
+import type { Finding } from '@shrike/schema';
+import type { ShrikeEventBus } from './events';
 
 export interface AgentLoopOptions {
   readonly session: AgentSession;
@@ -11,6 +13,8 @@ export interface AgentLoopOptions {
   readonly maxBudgetUsd?: number | null;
   readonly maxWallClockSec?: number | null;
   readonly submitGraceTurns?: number;
+  readonly eventBus?: ShrikeEventBus;
+  readonly runId?: string;
 }
 
 export interface AgentLoopResult {
@@ -107,6 +111,18 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
           billing,
           usage: ev.payload,
         });
+        opts.eventBus?.emit({
+          runId: opts.runId,
+          type: 'usage:updated',
+          role: opts.toolContext.role,
+          providerId: opts.session.providerId,
+          modelId: opts.session.modelId,
+          inputTokens: ev.payload.inputTokens,
+          outputTokens: ev.payload.outputTokens,
+          cacheReadTokens: ev.payload.cacheReadTokens ?? 0,
+          estimatedUsd: ev.payload.estimatedUsd ?? 0,
+          totalUsd: opts.router.ledger.getTotalUsd(),
+        });
       } else if (ev.type === 'error') {
         turnError = ev.payload.message;
       }
@@ -115,6 +131,12 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
     if (turnText) {
       finalText = turnText;
       opts.toolContext.runStore.appendMessage(opts.toolContext.agentId, 'assistant', { text: turnText });
+      opts.eventBus?.emit({
+        runId: opts.runId,
+        type: 'agent:text',
+        agentId: opts.toolContext.agentId,
+        text: turnText.slice(0, 400),
+      });
     }
 
     if (turnError && toolCalls.length === 0) {
@@ -153,12 +175,44 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
         continue;
       }
       const args = call.parsedArguments ?? {};
+      opts.eventBus?.emit({
+        runId: opts.runId,
+        type: 'tool:call',
+        agentId: opts.toolContext.agentId,
+        toolName: call.name,
+        callId: call.id,
+      });
       const result = await opts.toolBus.invoke(opts.toolContext, call.name, args);
       opts.toolContext.runStore.appendMessage(opts.toolContext.agentId, 'tool_result', {
         toolCallId: call.id,
         name: call.name,
         result,
       });
+      opts.eventBus?.emit({
+        runId: opts.runId,
+        type: 'tool:result',
+        agentId: opts.toolContext.agentId,
+        toolName: call.name,
+        success: result.success === true,
+        summary: typeof result.error === 'string' ? result.error.slice(0, 120) : undefined,
+      });
+      if (
+        (call.name === 'submit_finding' || call.name === 'submit_dependency_finding') &&
+        result.success === true &&
+        result.finding &&
+        typeof result.finding === 'object'
+      ) {
+        const saved = result.finding as Finding;
+        opts.eventBus?.emit({
+          runId: opts.runId,
+          type: 'finding:saved',
+          findingId: saved.id,
+          title: saved.title,
+          severity: saved.severity,
+          category: saved.category,
+          state: saved.state,
+        });
+      }
       if (SUBMISSION_TOOLS.has(call.name) && result.success !== true) {
         hadFailedSubmission = true;
       }

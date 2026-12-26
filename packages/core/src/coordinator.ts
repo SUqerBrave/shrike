@@ -1,5 +1,6 @@
 import type { ModelRole } from '@shrike/schema';
 import type { RunStore } from '@shrike/store';
+import type { ShrikeEventBus } from './events';
 
 export type AgentStatus = 'running' | 'waiting' | 'completed' | 'failed' | 'stopped';
 
@@ -16,9 +17,13 @@ export interface AgentNode {
 export class AgentCoordinator {
   private readonly nodes = new Map<string, AgentNode>();
   private readonly runStore: RunStore;
+  private readonly eventBus?: ShrikeEventBus;
+  private readonly runId?: string;
 
-  constructor(runStore: RunStore) {
+  constructor(runStore: RunStore, opts?: { eventBus?: ShrikeEventBus; runId?: string }) {
     this.runStore = runStore;
+    this.eventBus = opts?.eventBus;
+    this.runId = opts?.runId;
   }
 
   register(opts: {
@@ -38,6 +43,15 @@ export class AgentCoordinator {
     };
     this.nodes.set(node.agentId, node);
     this.persist();
+    this.eventBus?.emit({
+      runId: this.runId,
+      type: 'agent:registered',
+      agentId: node.agentId,
+      parentId: node.parentId,
+      name: node.name,
+      role: node.role,
+      status: node.status,
+    });
     return node;
   }
 
@@ -48,6 +62,13 @@ export class AgentCoordinator {
     if (summary !== undefined) existing.summary = summary;
     existing.updatedAt = new Date().toISOString();
     this.persist();
+    this.eventBus?.emit({
+      runId: this.runId,
+      type: 'agent:status',
+      agentId: existing.agentId,
+      status: existing.status,
+      summary: existing.summary,
+    });
   }
 
   list(): AgentNode[] {

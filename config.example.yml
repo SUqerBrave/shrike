@@ -108,7 +108,7 @@ policyZones:
     allowCloudProviders: true
     allowRawExploitPayloads: false
   sandbox_verifier:
-    allowCloudProviders: false      # 严禁将动态验证脚本或测试细节发往第三方云
+    allowCloudProviders: true       # 允许自由选择任意模型；建议使用自部署或无审查模型以保证动态验证质量
     onAllUnavailable: downgrade_static_only
   fast_utility:
     allowCloudProviders: true

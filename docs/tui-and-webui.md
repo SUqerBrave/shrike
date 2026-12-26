@@ -1,0 +1,76 @@
+# Shrike TUI（OMP 风格交互设计）与 WebUI 演进路线
+
+Shrike 采用 **事件驱动控制面（Event-Driven Control Plane）**，将审计执行内核与界面层彻底解耦：**今天的全屏 TUI** 与 **后续的 WebUI（`shrike serve`）** 共享同一套 `ShrikeEventBus` 实时事件流与 `state/events.jsonl` 持久化日志。
+
+---
+
+## 1. 交互设计原则（对齐 `oh-my-pi`）
+
+新版 `@shrike/tui` 去除了生硬的多窗格 Tab 仪表盘，全面采用 **OMP 风格会话式工作台**：
+
+1. **Always-Focused Composer（始终聚焦底部输入框 `❯`）**：
+   - 启动即输入，无须先按 `/` 切模式，也不会被单字母快捷键误吞输入。
+   - 输入 `/` 自动在输入框上方弹出 **实时模糊筛选的命令补全浮层**（`↑/↓` 选择、`Tab` 补全、`Enter` 执行）。
+   - `Ctrl+C` 遵循 OMP 习惯：**有草稿先清空输入框 / 有浮层先关浮层，空输入框再退出**；`Ctrl+D` 直接退出。
+2. **Welcome Card + 可滚动 Transcript**：
+   - 顶部紧凑圆角欢迎卡（显示 `cwd`、`deep` / `triage` / `sandbox` 当前模型与快捷键提示）。
+   - 中间为自然流动的可滚动消息流（`PageUp` / `PageDown` 翻页），实时展示审计阶段、路由分级、工具调用、缺陷卡片、体检报告与系统通知。
+3. **动态 Dock HUD（运行期按需出现）**：
+   - 空闲时完全隐藏，保持屏幕极简；仅在审计或评测运行期间出现在输入框上方（动画 Spinner + 阶段 + 活跃 Agent + 发现缺陷数 + 耗时）。
+4. **居中悬浮 Overlays（`Esc` 秒回输入框）**：
+   - **`Ctrl+P` / `/models` — Model Hub 悬浮窗**（`Tab` / `←/→` 切换 3 个子视图）：
+     - **`Roles (7)`**：`↑/↓` 选角色、`Enter` 打开 **可模糊搜索 + 支持直接输入 `<provider>/<model>` 的同域选择器**、`e` 切换 `effort`、`t` 实测连通、`s` 校验 PolicyZone 并保存。
+     - **`Providers`**：实时显示 `AUTH:STORED` / `AUTH:OAUTH` / `ENV` / `CLI` / `UNAUTH` 状态；`l` 打开登录向导、`x` 注销已存凭据、`Enter` 内联修改字段（`baseUrl` / `apiKeyEnv` / `command`）、`a` 直接新增本地 `openai_compat` Provider。
+     - **`Presets (4)`**：一键应用 `hybrid-byos` / `direct-api` / `max-quality` / `budget-saver`。
+   - **`Ctrl+O` / `/findings` — 缺陷与前置条件确认窗**（`p` 设为 `protected` / `u` 设为 `unprotected`）。
+   - **`Ctrl+B` / `/bench` — 评测中心**（`r` 直接实跑 `golden-appsec` `static-baseline`）。
+   - **`Ctrl+G` / `/agents` — 实时 Agent 拓扑树**。
+5. **无闪烁同步渲染**：每帧包裹 DEC 同步输出序列 `\x1b[?2026h ... \x1b[?2026l`。
+
+---
+
+## 2. 启动方式与斜杠命令
+
+```bash
+shrike                              # 交互式终端直接启动 OMP 风格全屏 TUI
+shrike tui --tab models             # 启动时直接打开 Model Hub 悬浮窗
+shrike tui -t ./my-repo             # 指定目标工作目录
+```
+
+| 斜杠命令 | 快捷键 | 说明 |
+| :--- | :---: | :--- |
+| `/audit [path] [--deep]` | — | 启动白盒审计（`--deep` 跳过分诊层直入 `auditor_deep`） |
+| `/login [provider]` | `l`（Providers 内） | 打开 Provider 登录向导（区域/协议选择、掩码输入、`/models` 验活，存 `~/.shrike/auth.db`） |
+| `/logout [provider]` | `x`（Providers 内） | 注销已保存的 Provider 凭据 |
+| `/models` | `Ctrl+P` | 打开 Model Hub（Roles / Providers / Presets） |
+| `/discover [provider]` | `r`（Model Hub 内） | 实时调用各 Provider `/models`（或 Anthropic `/v1/models`）拉取真实可用模型并缓存至 `~/.shrike/model-cache.json` |
+| `/findings` | `Ctrl+O` | 打开缺陷详情与前置条件确认窗 |
+| `/bench [run]` | `Ctrl+B` | 打开评测汇总（加 `run` 立即运行 `static-baseline`） |
+| `/agents` | `Ctrl+G` | 打开实时多 Agent 拓扑图 |
+| `/doctor` | — | 在消息流输出 Bun / Rust 引擎 / 扫描器 / PolicyZone 体检报告 |
+| `/preset <name>` | — | 一键应用 4 套预设之一 |
+| `/set <role> <ref> [effort]` | — | 修改角色主模型（硬拦截跨 PolicyZone） |
+| `/save` | `s`（Model Hub 内） | 校验 PolicyZone 并原子保存配置 |
+| `/clear` | `Ctrl+L` | 清空消息流（保留 Welcome 卡片） |
+| `/help` | — | 查看全部命令 |
+| `/quit` | `Ctrl+D` / 双击 `Ctrl+C` | 退出并恢复终端 |
+
+---
+
+## 3. 共享事件总线架构（TUI + 未来 WebUI）
+
+```mermaid
+flowchart LR
+    Core["@shrike/core\n(audit-orchestrator / coordinator / agent-loop)"] --> Bus["ShrikeEventBus\n(单调 seq + Ring Buffer)"]
+    Bus --> Persist["RunStore\nstate/events.jsonl (NDJSON)"]
+    Bus --> TUI["@shrike/tui\n(进程内订阅 · 零网络开销)"]
+    Bus --> Server["未来: @shrike/server\n(shrike serve · HTTP + WS/SSE)"]
+    Persist --> Server
+    Server --> WebUI["未来: apps/web\n(React + Vite + Tailwind)"]
+```
+
+| 阶段 | 模块 | 核心内容 |
+| :--- | :--- | :--- |
+| **Phase 1（已完成）** | `@shrike/core` + `@shrike/store` + `@shrike/tui` | `ShrikeEventBus`、`state/events.jsonl`、OMP 风格全屏 TUI（Always-Focused Composer + Overlays） |
+| **Phase 2（规划）** | `packages/server`（`shrike serve --port 4317`） | `Bun.serve` REST API + WebSocket `/ws/runs/:id` 实时推送与 `seq` 断点回放 |
+| **Phase 3（规划）** | `apps/web`（React + Vite + Tailwind） | 可视化 Agent DAG、Model Router Studio、双栏 Patch Diff 审阅器与评测趋势图表 |

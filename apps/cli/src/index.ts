@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { runAuditCommand } from './commands/audit';
+import { runAuthCommand, runLoginCommand, runLogoutCommand } from './commands/auth';
 import { runBenchCommand } from './commands/bench';
 import { runBriefCommand } from './commands/brief';
 import { runConfirmCommand } from './commands/confirm';
@@ -9,13 +10,19 @@ import { runModelsCommand } from './commands/models';
 import { runPatchCommand } from './commands/patch';
 import { runResumeCommand } from './commands/resume';
 import { runRouterCommand } from './commands/router';
+import { runTuiCommand } from './commands/tui';
 
 function printHelp(): void {
   console.log(`Shrike — Defensive White-box AppSec Audit & Dynamic Verification CLI
 
 Usage:
+  shrike                                                  # Launch interactive TUI (TTY)
+  shrike tui [--tab audit|models|findings|bench|doctor] [--config <path>] [-t <path>]
   shrike init [--force] [-i|--interactive]
-  shrike models [interactive|list|set|preset|provider] [--config <path>]
+  shrike login [provider-id] [--config <path>] [--account <label>] [--base-url <url>] [--key-stdin] [--no-save]
+  shrike logout [provider-id] [--all] [--account <label>]
+  shrike auth [status|list] [--config <path>] [--json]
+  shrike models [interactive|list|discover|set|preset|provider] [--config <path>]
   shrike config [interactive|list|set|preset|provider] [--config <path>]
   shrike doctor [--json]
   shrike router test [--config <path>] [--role <name>] [--live] [--json]
@@ -34,14 +41,30 @@ async function main(): Promise<number> {
   const args = process.argv.slice(2);
   const cmd = args[0];
 
-  if (!cmd || cmd === '-h' || cmd === '--help' || cmd === 'help') {
+  if (!cmd) {
+    if (process.stdin.isTTY && process.stdout.isTTY) {
+      return await runTuiCommand([]);
+    }
+    printHelp();
+    return 0;
+  }
+
+  if (cmd === '-h' || cmd === '--help' || cmd === 'help') {
     printHelp();
     return 0;
   }
 
   switch (cmd) {
+    case 'tui':
+      return await runTuiCommand(args.slice(1));
     case 'init':
       return await runInit(args.slice(1));
+    case 'login':
+      return await runLoginCommand(args.slice(1));
+    case 'logout':
+      return await runLogoutCommand(args.slice(1));
+    case 'auth':
+      return await runAuthCommand(args.slice(1));
     case 'models':
     case 'config':
       return await runModelsCommand(args.slice(1));

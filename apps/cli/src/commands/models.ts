@@ -4,13 +4,17 @@ import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import {
   CONFIG_PROFILES,
-  MODEL_PRESETS,
   ModelRouter,
   ROLE_METADATA,
   applyConfigProfile,
+  discoverAllProviderModels,
+  evaluateModelRecommendation,
+  getProviderModelCandidates,
+  hydrateCatalogFromCache,
   loadConfigFromYamlString,
   saveConfig,
   type ConfigProfileName,
+  type DiscoveredModel,
 } from '@shrike/router';
 import {
   ALL_MODEL_ROLES,
@@ -263,24 +267,45 @@ export async function runModelsInteractive(opts: ModelsInteractiveOptions): Prom
     const roleCfg = config.modelRoles[role]!;
     const meta = ROLE_METADATA[role];
     const zone: PolicyZone = roleCfg.policyZone;
-    const sameZoneProviders = Object.entries(config.providers)
-      .filter(([, p]) => p.policyZone === zone)
-      .map(([id]) => id);
 
-    const presetRefs: string[] = [];
-    for (const pid of sameZoneProviders) {
-      const models = MODEL_PRESETS[pid] ?? [];
-      for (const m of models) presetRefs.push(`${pid}/${m}`);
+    const catalog = hydrateCatalogFromCache(config);
+    const sourceRank: Record<DiscoveredModel['source'], number> = {
+      custom: -1,
+      live: 0,
+      cache: 1,
+      configured: 2,
+      preset: 3,
+    };
+    const presetCandidates: DiscoveredModel[] = [];
+    for (const pid of Object.keys(config.providers)) {
+      presetCandidates.push(...getProviderModelCandidates(config, pid, catalog));
     }
+    presetCandidates.sort((a, b) => {
+      const sr = sourceRank[a.source] - sourceRank[b.source];
+      if (sr !== 0) return sr;
+      const ra = evaluateModelRecommendation(role, a.id, config.providers[a.providerId]).recommended ? 0 : 1;
+      const rb = evaluateModelRecommendation(role, b.id, config.providers[b.providerId]).recommended ? 0 : 1;
+      if (ra !== rb) return ra - rb;
+      return a.ref.localeCompare(b.ref);
+    });
+    const presetRefs = presetCandidates.map((m) => m.ref);
 
     opts.print('');
     opts.print(`Editing role: ${role} — ${meta.title}`);
+    opts.print(`  Recommended: ${meta.recommendedHint}`);
     opts.print(`  Zone: ${zone} (hard-isolated) | ${meta.description}`);
     opts.print(`  Current primary: ${roleCfg.primary} (effort=${roleCfg.effort})`);
-    opts.print('  Same-zone presets:');
-    presetRefs.forEach((ref, i) => opts.print(`    [${i + 1}] ${ref}`));
+    opts.print('  Available models (live/cached first, all providers):');
+    presetCandidates.slice(0, 30).forEach((m, i) => {
+      const rec = evaluateModelRecommendation(role, m.id, config.providers[m.providerId]);
+      const recTag = rec.tag ? ` ${rec.recommended ? rec.tag : `[${rec.tag}]`}` : '';
+      opts.print(`    [${i + 1}] ${m.ref} [${m.source}]${recTag}`);
+    });
+    if (presetCandidates.length > 30) {
+      opts.print(`    ... (${presetCandidates.length - 30} more; type <provider>/<model> directly)`);
+    }
     const rawPrimary = (
-      await opts.ask('  Choose preset # or enter <provider>/<model> (blank keeps current): ')
+      await opts.ask('  Choose # or enter <provider>/<model> (blank keeps current): ')
     ).trim();
 
     let nextPrimary = roleCfg.primary;
@@ -314,6 +339,32 @@ export async function runModelsInteractive(opts: ModelsInteractiveOptions): Prom
       : curFbs;
 
     const candidate = structuredClone(config);
+    let verifierAdvisory: string | undefined;
+    const slash = nextPrimary.indexOf('/');
+    if (slash > 0 && slash < nextPrimary.length - 1) {
+      const pid = nextPrimary.slice(0, slash);
+      const mid = nextPrimary.slice(slash + 1);
+      const provider = candidate.providers[pid];
+      if (provider && provider.policyZone !== zone) {
+        const suffix =
+          zone === 'fast_utility'
+            ? '_fast'
+            : zone === 'sandbox_verifier'
+              ? '_sandbox'
+              : '_frontier';
+        const aliasId = pid.endsWith(suffix) ? pid : `${pid}${suffix}`;
+        if (!candidate.providers[aliasId]) {
+          candidate.providers[aliasId] = { ...provider, policyZone: zone };
+        }
+        nextPrimary = `${aliasId}/${mid}`;
+      }
+      const finalPid = nextPrimary.slice(0, nextPrimary.indexOf('/'));
+      const finalProvider = candidate.providers[finalPid];
+      if (role === 'poc_verifier' && finalProvider && finalProvider.billing !== 'self_hosted') {
+        verifierAdvisory =
+          '  提示: 建议使用自部署或无审查模型以保证动态验证质量。';
+      }
+    }
     candidate.modelRoles[role] = {
       primary: nextPrimary,
       effort: nextEffort,
@@ -326,6 +377,7 @@ export async function runModelsInteractive(opts: ModelsInteractiveOptions): Prom
       config = candidate;
       dirty = true;
       opts.print(`  Updated ${role} -> ${nextPrimary} (effort=${nextEffort}).`);
+      if (verifierAdvisory) opts.print(verifierAdvisory);
     } catch (err) {
       opts.print(`  PolicyZone violation rejected: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -336,6 +388,7 @@ function printModelsHelp(): void {
   console.log(`Usage:
   shrike models [--config <path>]                         # Interactive role/model configurator
   shrike models list [--config <path>] [--json]           # List 7 roles & providers
+  shrike models discover [--provider <id>] [--config <path>] [--json] # Fetch live models from provider /models
   shrike models set <role> <provider/model> [--effort <low|medium|high|xhigh>] [--fallbacks <a/b,c/d>] [--config <path>]
   shrike models preset <hybrid-byos|direct-api|max-quality|budget-saver> [--config <path>]
   shrike models provider set <providerId> [--base-url <url>] [--api-key-env <env>] [--command <cmd>] [--config <path>]
@@ -384,6 +437,26 @@ export async function runModelsCommand(args: string[]): Promise<number> {
         return 0;
       }
       renderDashboard(config, configPath, fromTemplate, (s) => console.log(s));
+      return 0;
+    }
+
+    if (sub === 'discover') {
+      const providerId = getFlagValue(args, '--provider');
+      const { config } = loadWorkingConfig(configPath);
+      const results = await discoverAllProviderModels(config, { providerId });
+      if (args.includes('--json')) {
+        console.log(JSON.stringify(results, null, 2));
+        return 0;
+      }
+      for (const [pid, res] of Object.entries(results)) {
+        console.log(`[${res.status}] ${pid} (${res.latencyMs}ms) — ${res.detail ?? ''}`);
+        for (const m of res.models.slice(0, 40)) {
+          console.log(`    - ${m.ref} [${m.source}]`);
+        }
+        if (res.models.length > 40) {
+          console.log(`    ... (${res.models.length - 40} more)`);
+        }
+      }
       return 0;
     }
 

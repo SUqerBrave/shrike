@@ -16,6 +16,7 @@
     "@shrike/schema": "workspace:*",
     "@shrike/static-engine": "workspace:*",
     "@shrike/store": "workspace:*",
+    "@shrike/tui": "workspace:*",
     "@shrike/worktree": "workspace:*"
   }
 }

@@ -7,6 +7,7 @@ import {
   type EffortLevel,
   type ModelRole,
   type PolicyZone,
+  type ProviderConfig,
   type ShrikeConfig,
 } from '@shrike/schema';
 
@@ -14,6 +15,7 @@ export interface RoleMetadata {
   readonly title: string;
   readonly defaultZone: PolicyZone;
   readonly recommendedEffort: EffortLevel;
+  readonly recommendedHint: string;
   readonly description: string;
 }
 
@@ -22,45 +24,91 @@ export const ROLE_METADATA: Readonly<Record<ModelRole, RoleMetadata>> = {
     title: 'Brief Architect (测绘)',
     defaultZone: 'defensive_frontier',
     recommendedEffort: 'medium',
+    recommendedHint: '推荐: 中高端闭源推理模型',
     description: '生成与维护 AuditBrief（业务背景、角色权限与信任边界）。',
   },
   sast_triage: {
     title: 'SAST Triage (分诊)',
     defaultZone: 'fast_utility',
     recommendedEffort: 'low',
+    recommendedHint: '推荐: 低成本快模型 (Flash/Haiku/本地)',
     description: '对常规路由与外部 SAST/SCA 告警做低成本初筛，疑难自动 escalate_to_deep。',
   },
   auditor_deep: {
     title: 'Auditor Deep (深审)',
     defaultZone: 'defensive_frontier',
     recommendedEffort: 'high',
+    recommendedHint: '推荐: 最强闭源推理模型',
     description: '核心跨文件业务逻辑、鉴权越权（AuthN/AuthZ）与并发竞态深度白盒审计。',
   },
   poc_verifier: {
     title: 'PoC Verifier (动态验证)',
     defaultZone: 'sandbox_verifier',
     recommendedEffort: 'medium',
-    description: '仅限自托管开源模型，在隔离沙箱内执行动态复现与并发竞态实锤。',
+    recommendedHint: '推荐: 自部署或无审查模型（以保证验证质量）',
+    description: '在隔离沙箱内执行动态复现与并发竞态实锤（建议使用自部署或无审查模型以保证质量）。',
   },
   patch_author: {
     title: 'Patch Author (补丁生成)',
     defaultZone: 'defensive_frontier',
     recommendedEffort: 'high',
+    recommendedHint: '推荐: 强代码生成与推理模型',
     description: '在隔离 Git Worktree 中编写最小化安全修复补丁并跑检查。',
   },
   patch_reviewer: {
     title: 'Patch Reviewer (盲审)',
     defaultZone: 'defensive_frontier',
     recommendedEffort: 'high',
+    recommendedHint: '推荐: 异构强推理模型 (避开同源盲区)',
     description: '独立异构模型盲审候选 Diff 与校验 SHA-256，防止同源盲区。',
   },
   smol: {
     title: 'Smol (轻量杂务)',
     defaultZone: 'fast_utility',
     recommendedEffort: 'low',
+    recommendedHint: '推荐: 轻量高速低成本模型',
     description: '摘要、分类与辅助性文本处理，优先走低成本本地或 Haiku 模型。',
   },
 };
+
+export interface ModelRecommendation {
+  readonly recommended: boolean;
+  readonly tag?: string;
+}
+
+const FAST_MODEL_RE = /flash|haiku|mini|nano|small|lite|fast|7b|8b|35b|air/i;
+const FRONTIER_MODEL_RE = /opus|sonnet|max|pro|gpt-5|gpt-4\.1|glm-5|deepseek-v4|r1|o3|o4/i;
+const VERIFIER_MODEL_RE = /deepseek|uncensored|abliterated|dolphin/i;
+
+export function evaluateModelRecommendation(
+  role: ModelRole,
+  modelId: string,
+  provider?: ProviderConfig,
+): ModelRecommendation {
+  if (role === 'poc_verifier') {
+    if (provider?.billing === 'self_hosted' || VERIFIER_MODEL_RE.test(modelId)) {
+      return { recommended: true, tag: '★推荐' };
+    }
+    return { recommended: false, tag: '建议自部署/无审查' };
+  }
+
+  if (role === 'sast_triage' || role === 'smol') {
+    if (provider?.policyZone === 'fast_utility' || FAST_MODEL_RE.test(modelId)) {
+      return { recommended: true, tag: '★推荐' };
+    }
+    return { recommended: false };
+  }
+
+  // defensive_frontier roles: auditor_deep / patch_author / patch_reviewer / brief_architect
+  if (provider?.policyZone === 'defensive_frontier') {
+    if (FRONTIER_MODEL_RE.test(modelId) || !FAST_MODEL_RE.test(modelId)) {
+      return { recommended: true, tag: '★推荐' };
+    }
+  } else if (FRONTIER_MODEL_RE.test(modelId) && !FAST_MODEL_RE.test(modelId)) {
+    return { recommended: true, tag: '★推荐' };
+  }
+  return { recommended: false };
+}
 
 export const MODEL_PRESETS: Readonly<Record<string, readonly string[]>> = {
   claude_code: ['claude-sonnet-4.5', 'claude-opus-4.5'],

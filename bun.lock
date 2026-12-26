@@ -28,6 +28,7 @@
         "@shrike/schema": "workspace:*",
         "@shrike/static-engine": "workspace:*",
         "@shrike/store": "workspace:*",
+        "@shrike/tui": "workspace:*",
         "@shrike/worktree": "workspace:*",
       },
     },
@@ -37,6 +38,7 @@
       "dependencies": {
         "@shrike/core": "workspace:*",
         "@shrike/router": "workspace:*",
+        "@shrike/sandbox": "workspace:*",
         "@shrike/schema": "workspace:*",
         "@shrike/static-engine": "workspace:*",
         "@shrike/store": "workspace:*",
@@ -122,6 +124,18 @@
         "@shrike/schema": "workspace:*",
       },
     },
+    "packages/tui": {
+      "name": "@shrike/tui",
+      "version": "0.1.0",
+      "dependencies": {
+        "@shrike/bench": "workspace:*",
+        "@shrike/core": "workspace:*",
+        "@shrike/native": "workspace:*",
+        "@shrike/router": "workspace:*",
+        "@shrike/schema": "workspace:*",
+        "@shrike/store": "workspace:*",
+      },
+    },
     "packages/worktree": {
       "name": "@shrike/worktree",
       "version": "0.1.0",
@@ -152,6 +166,8 @@
     "@shrike/static-engine": ["@shrike/static-engine@workspace:packages/static-engine"],
 
     "@shrike/store": ["@shrike/store@workspace:packages/store"],
+
+    "@shrike/tui": ["@shrike/tui@workspace:packages/tui"],
 
     "@shrike/worktree": ["@shrike/worktree@workspace:packages/worktree"],
 

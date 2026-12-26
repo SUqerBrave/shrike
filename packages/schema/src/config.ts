@@ -236,10 +236,6 @@ export class PolicyZoneViolationError extends Error {
 export function validatePolicyZoneIsolation(config: ShrikeConfig): void {
   const violations: string[] = [];
 
-  if (config.policyZones.sandbox_verifier.allowCloudProviders) {
-    violations.push('policyZones.sandbox_verifier.allowCloudProviders must be false');
-  }
-
   for (const role of ALL_MODEL_ROLES) {
     const roleCfg = config.modelRoles[role];
     if (!roleCfg) {
@@ -262,14 +258,6 @@ export function validatePolicyZoneIsolation(config: ShrikeConfig): void {
       );
     }
 
-    if (roleCfg.policyZone === 'sandbox_verifier') {
-      if (provider.runtime !== 'openai_compat' || provider.billing !== 'self_hosted') {
-        violations.push(
-          `sandbox_verifier role "${role}" primary provider "${providerId}" must be self-hosted openai_compat (got runtime="${provider.runtime}", billing="${provider.billing}")`,
-        );
-      }
-    }
-
     const fallbacks = config.retry.fallbackChains[role] ?? [];
     for (const fb of fallbacks) {
       const { providerId: fbProviderId } = parseModelRef(fb);
@@ -288,25 +276,6 @@ export function validatePolicyZoneIsolation(config: ShrikeConfig): void {
           `Cross-zone fallback violation for role "${role}": fallback "${fb}" belongs to zone "${fbProvider.policyZone}", expected "${roleCfg.policyZone}"`,
         );
       }
-      if (
-        roleCfg.policyZone === 'sandbox_verifier' &&
-        (fbProvider.runtime !== 'openai_compat' || fbProvider.billing !== 'self_hosted')
-      ) {
-        violations.push(
-          `sandbox_verifier fallback "${fb}" must be self-hosted openai_compat`,
-        );
-      }
-    }
-  }
-
-  for (const [providerId, provider] of Object.entries(config.providers)) {
-    if (
-      provider.policyZone === 'sandbox_verifier' &&
-      (provider.runtime !== 'openai_compat' || provider.billing !== 'self_hosted')
-    ) {
-      violations.push(
-        `Provider "${providerId}" in sandbox_verifier zone must be self-hosted openai_compat`,
-      );
     }
   }
 
@@ -316,4 +285,23 @@ export function validatePolicyZoneIsolation(config: ShrikeConfig): void {
       violations,
     );
   }
+}
+
+export function collectPolicyZoneAdvisories(config: ShrikeConfig): string[] {
+  const advisories: string[] = [];
+  const verifierRole = config.modelRoles.poc_verifier;
+  if (verifierRole) {
+    try {
+      const { providerId } = parseModelRef(verifierRole.primary);
+      const provider = config.providers[providerId];
+      if (provider && provider.billing !== 'self_hosted') {
+        advisories.push(
+          `提示: poc_verifier 当前使用非自托管模型 (${verifierRole.primary})，建议使用自部署或无审查模型以保证动态验证质量。`,
+        );
+      }
+    } catch {
+      // Invalid ref is handled by validatePolicyZoneIsolation
+    }
+  }
+  return advisories;
 }

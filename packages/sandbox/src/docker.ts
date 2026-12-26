@@ -9,7 +9,8 @@ import {
 
 export function wrapExecWithTimeout(cmd: string, timeoutSec: number): string[] {
   const safeTimeout = Math.max(1, Math.ceil(timeoutSec) + 1);
-  return ['timeout', '-k', '5', String(safeTimeout), 'sh', '-lc', cmd];
+  const bootstrapped = `[ -f /tmp/shrike-proxy.env ] && . /tmp/shrike-proxy.env; ${cmd}`;
+  return ['timeout', '-k', '5', String(safeTimeout), 'sh', '-lc', bootstrapped];
 }
 
 export function buildDockerCreateArgs(spec: SandboxSpec): string[] {

@@ -1,6 +1,11 @@
 import { ToolBus } from '@shrike/mcp-server';
 import { VerifierUnavailableError, type ModelRouter } from '@shrike/router';
-import { ShrikeProxyClient, type SandboxSession } from '@shrike/sandbox';
+import {
+  ShrikeProxyClient,
+  rewriteTargetUrlForSandbox,
+  type DeferredSandboxSession,
+  type SandboxSession,
+} from '@shrike/sandbox';
 import {
   resolveMaxTurnsForRole,
   type AuditUnit,
@@ -115,8 +120,8 @@ export function applyVerificationResult(
   } else {
     updated = {
       ...finding,
-      state: 'StaticOnlyConfirmed',
-      confidence: 'medium',
+      state: finding.state === 'NeedsConfirmation' ? 'NeedsConfirmation' : 'StaticOnlyConfirmed',
+      confidence: finding.state === 'NeedsConfirmation' ? finding.confidence : 'medium',
       verificationSummary: `env_blocked: ${result.summaryForFrontier}`,
       updatedAt: now,
     };
@@ -147,9 +152,15 @@ export async function runDynamicVerificationStage(opts: {
   mode: VerificationMode;
   targetBaseUrl?: string;
 }): Promise<{ verified: number; ruledOut: number; staticOnly: number }> {
+  const includeNeedsConfirm = opts.mode === 'live_target' || opts.mode === 'container_boot';
   const candidates = opts.runStore
     .listFindings()
-    .filter((f) => f.state === 'StaticConfirmed' || f.state === 'QueuedForPoC');
+    .filter(
+      (f) =>
+        f.state === 'StaticConfirmed' ||
+        f.state === 'QueuedForPoC' ||
+        (includeNeedsConfirm && f.state === 'NeedsConfirmation'),
+    );
 
   let verified = 0;
   let ruledOut = 0;
@@ -161,15 +172,17 @@ export async function runDynamicVerificationStage(opts: {
 
   let proxyClient: ShrikeProxyClient | undefined;
   let verifierUnavailable = false;
+  let effectiveBaseUrl = opts.targetBaseUrl;
+  let resolvedSandboxKind: 'docker' | 'local_harness' | undefined;
 
   for (const finding of candidates) {
-    const ticket = buildVerificationTicket(finding, {
+    const preTicket = buildVerificationTicket(finding, {
       mode: opts.mode,
-      targetBaseUrl: opts.targetBaseUrl,
+      targetBaseUrl: effectiveBaseUrl,
       maxConcurrency: opts.config.sandbox.raceBurst.maxConcurrency,
       timeoutSec: opts.config.sandbox.timeoutSec,
     });
-    opts.runStore.saveVerificationTicket(ticket);
+    opts.runStore.saveVerificationTicket(preTicket);
 
     if (verifierUnavailable) {
       opts.runStore.saveFinding({
@@ -194,24 +207,58 @@ export async function runDynamicVerificationStage(opts: {
     });
 
     try {
-      const session = await opts.router.spawnForRole('poc_verifier', {
-        runId: opts.runId,
-        agentId,
-        systemPrompt:
-          'You are an isolated sandbox dynamic verification agent. Verify the assigned VerificationTicket using sandbox_exec / proxy_replay / run_race_burst and conclude by calling submit_verification_result. Never fabricate exchange_ids.',
-        allowedTools: opts.toolBus.getToolDefinitions('poc_verifier', false).map((t) => t.name),
-        tools: opts.toolBus.getToolDefinitions('poc_verifier', false),
-        workspacePath: opts.repoRoot,
-        workspaceMode: 'readonly',
-      });
-
       if (!proxyClient) {
         const endpoint = await opts.sandboxSession.getProxyEndpoint();
         if (endpoint) {
           proxyClient = new ShrikeProxyClient(endpoint.controlUrl);
           await proxyClient.waitUntilReady(5000);
         }
+        const maybeDeferred = opts.sandboxSession as Partial<DeferredSandboxSession>;
+        resolvedSandboxKind =
+          maybeDeferred.resolvedKind ??
+          (opts.sandboxSession.kind === 'docker' || opts.sandboxSession.kind === 'local_harness'
+            ? opts.sandboxSession.kind
+            : undefined);
+        if (opts.targetBaseUrl && resolvedSandboxKind === 'docker') {
+          effectiveBaseUrl = rewriteTargetUrlForSandbox(opts.targetBaseUrl, 'docker');
+        }
       }
+
+      const ticket =
+        effectiveBaseUrl !== preTicket.targetBaseUrl
+          ? buildVerificationTicket(finding, {
+              mode: opts.mode,
+              targetBaseUrl: effectiveBaseUrl,
+              maxConcurrency: opts.config.sandbox.raceBurst.maxConcurrency,
+              timeoutSec: opts.config.sandbox.timeoutSec,
+            })
+          : preTicket;
+      if (ticket !== preTicket) {
+        opts.runStore.saveVerificationTicket(ticket);
+      }
+
+      const session = await opts.router.spawnForRole('poc_verifier', {
+        runId: opts.runId,
+        agentId,
+        systemPrompt: [
+          'You are an isolated sandbox dynamic verification agent operating inside shrike-sandbox.',
+          'Your job is to verify the assigned VerificationTicket against the live/booted target service using real HTTP traffic recorded by shrike-proxy, then call submit_verification_result.',
+          'Environment:',
+          '- Source repo is mounted read-only at /workspace/repo.',
+          '- Writable scratch dir is /workspace/work.',
+          '- http_proxy/https_proxy (http://127.0.0.1:48080) is pre-configured for curl, python3, and node inside sandbox_exec.',
+          'Procedure:',
+          '1. Inspect /workspace/repo (e.g. via sandbox_exec ls/cat) if needed to confirm exact routes, auth headers, payload schema, and any state/health endpoints.',
+          '2. Send real HTTP verification requests through the proxy via sandbox_exec (curl -sS -i ...) or proxy_replay.',
+          '3. For race_condition tickets, use run_race_burst with host, port, a valid HTTP/1.1 rawHttpRequest (headers ending in \\r\\n\\r\\n with Content-Length matching the body), and concurrency (e.g. 10-20).',
+          '4. Call proxy_list_requests to obtain real exchangeIds. NEVER fabricate exchangeIds.',
+          '5. Call submit_verification_result with outcome ("verified_reproducible" | "blocked_by_control" | "env_blocked"), modeUsed, real exchangeIds, summaryForFrontier, stateDiffSummary (if observed), and regressionAssertion.',
+        ].join('\n'),
+        allowedTools: opts.toolBus.getToolDefinitions('poc_verifier', false).map((t) => t.name),
+        tools: opts.toolBus.getToolDefinitions('poc_verifier', false),
+        workspacePath: opts.repoRoot,
+        workspaceMode: 'readonly',
+      });
 
       const loopRes = await runAgentLoop({
         session,
@@ -252,8 +299,8 @@ export async function runDynamicVerificationStage(opts: {
       } else {
         opts.runStore.saveFinding({
           ...finding,
-          state: 'StaticOnlyConfirmed',
-          confidence: 'medium',
+          state: finding.state === 'NeedsConfirmation' ? 'NeedsConfirmation' : 'StaticOnlyConfirmed',
+          confidence: finding.state === 'NeedsConfirmation' ? finding.confidence : 'medium',
           verificationSummary: `verifier_incomplete: ${loopRes.stopReason}`,
           updatedAt: new Date().toISOString(),
         });

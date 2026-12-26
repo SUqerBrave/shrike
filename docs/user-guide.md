@@ -39,9 +39,16 @@ bun run shrike doctor
 
 ---
 
-## 2. 3 分钟快速上手（OMP 风格交互式模型配置）
+## 2. 3 分钟快速上手（全屏 TUI / 交互式配置）
 
-Shrike 提供类似 **OMP（oh-my-pi）** 的交互式模型与角色配置器，可直接用 `shrike init -i` 或 `shrike models`（别名 `shrike config`）进入配置面板：
+可以直接启动 **Strix + OMP 风格全屏 TUI**（详见 [tui-and-webui.md](./tui-and-webui.md)），在单个界面内完成审计监控、7 角色模型切换、前置条件确认、评测与环境体检：
+
+```bash
+shrike              # 交互式终端直接启动全屏 TUI（默认 5 个视图 + / 斜杠命令）
+shrike tui --tab models
+```
+
+也可以使用轻量命令行配置器（`shrike init -i` / `shrike models`）：
 
 ```bash
 # 方式 A：首次初始化并立即进入交互式配置
@@ -66,6 +73,10 @@ bun run shrike config --config .shrike/config.yml
 ```bash
 # 查看当前 7 角色与 Provider
 bun run shrike models list
+
+# 实时从各 Provider /models 接口拉取真实可用模型（并写入本地缓存 ~/.shrike/model-cache.json）
+bun run shrike models discover
+bun run shrike models discover --provider local_deepseek
 
 # 一键切换预设方案
 bun run shrike models preset hybrid-byos
@@ -96,7 +107,7 @@ bun run shrike router test --live
 | 1 | `brief_architect` | `defensive_frontier` | `claude_code/claude-sonnet-4.5` | `medium` | 生成与维护 `AuditBrief`（业务背景、角色权限、信任边界） |
 | 2 | `sast_triage` | `fast_utility` | `local_utility/deepseek-flash-1214` | `low` | 对常规路由与外部 SAST/SCA 告警初筛分诊；遇疑难自动调用 `escalate_to_deep` |
 | 3 | `auditor_deep` | `defensive_frontier` | `claude_code/claude-opus-4.5` | `high` | 核心跨文件业务逻辑、AuthN/AuthZ 与并发竞态深度白盒审计 |
-| 4 | `poc_verifier` | `sandbox_verifier` | `local_deepseek/deepseek-flash-1214` | `medium` | **硬锁定自托管 `openai_compat`**，在隔离沙箱内做动态复现与竞态实锤 |
+| 4 | `poc_verifier` | `sandbox_verifier` | `local_deepseek/deepseek-flash-1214` | `medium` | 在隔离沙箱内做动态复现与竞态实锤（**推荐自部署或无审查模型**以保证质量） |
 | 5 | `patch_author` | `defensive_frontier` | `codex_local/gpt-5.4` | `high` | 在隔离 Git Worktree 中生成最小化安全修复 Patch |
 | 6 | `patch_reviewer` | `defensive_frontier` | `anthropic_api/claude-sonnet-4.5` | `high` | 异构独立盲审候选 Patch 与 Diff SHA-256 校验 |
 | 7 | `smol` | `fast_utility` | `local_utility/deepseek-flash-1214` | `low` | 轻量摘要、归类与辅助任务 |
@@ -131,9 +142,33 @@ which claude && which codex
 bun run shrike router test
 ```
 
-### B. Direct API（Anthropic / OpenAI）
+### B. 订阅与 Provider 统一登录（推荐：`shrike login` / TUI `/login`）
 
-在运行环境中导出对应密钥即可（配置文件只存环境变量名，不存明文密钥）：
+无需手动在每个终端 `export` 环境变量。Shrike 提供统一的本地凭据库（`~/.shrike/auth.db`，权限 `0600`），并严格遵循 **`.shrike/config.yml` 不存任何明文密钥** 的原则：
+
+```bash
+# 交互式选择订阅或 API Provider 登录（支持 region / 协议切换 + 掩码输入 + /models 实时验活）
+shrike login
+shrike login qwen_token_plan          # QwenCloud / 阿里云百炼 Token Plan（OpenAI / Anthropic 双协议）
+shrike login anthropic_api            # Anthropic Direct API
+shrike login claude_code              # 复用本地官方 claude CLI（Pro / Max 订阅）
+shrike login codex_local              # 复用本地官方 codex CLI（ChatGPT Plus / Pro 订阅）
+shrike login local_self_hosted        # 自托管 vLLM / SGLang / Ollama（sandbox_verifier）
+
+# 查看全部 Provider 登录态与来源（不回显任何明文密钥）
+shrike auth status
+shrike auth status --json
+
+# 注销某个或全部已保存凭据
+shrike logout qwen_token_plan
+shrike logout --all
+```
+
+凭据解析优先级：**显式环境变量 `ENV` > `~/.shrike/auth.db` 中保存的 OAuth / API Key**（同源 `*_fast` / `*_utility` 辅助 Provider 自动继承主订阅登录态）。
+
+内置支持：`qwen_token_plan`、`claude_code`、`codex_local`、`anthropic_api`、`openai_api`、`deepseek_api`、`zhipu_glm`、`moonshot_kimi`、`openrouter`、`github_models`（支持导入 `gh auth token`）、`local_self_hosted`。
+
+若在 CI/CD 中运行，仍可直接使用环境变量：
 
 ```bash
 export ANTHROPIC_API_KEY="sk-ant-..."
@@ -152,7 +187,7 @@ bun run shrike models provider set local_utility  --base-url http://127.0.0.1:80
 bun run shrike router test --live --role poc_verifier
 ```
 
-> **安全边界提醒**：`sandbox_verifier` 域禁止配置任何云端 Provider（`allowCloudProviders: false`）。若所有本地验证模型不可用，系统会自动安全降级为 `StaticOnlyConfirmed`，**绝不会**将动态验证流量静默发送到第三方云端。
+> **验证模型质量建议**：`poc_verifier` 支持自由选择任意已配置模型，不再强制仅限本地。但为获得更稳定的动态复现与竞态验证效果，**建议使用自部署或无审查模型**（如本地 vLLM/SGLang 部署的 `deepseek-flash-1214`）。若当前配置的验证模型全部不可达，系统会自动安全降级为 `StaticOnlyConfirmed`。
 
 ---
 

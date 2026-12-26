@@ -6,8 +6,11 @@ import type { ModelRouter } from '@shrike/router';
 import {
   DeferredSandboxSession,
   DockerSandboxSession,
+  TargetContainerRunner,
+  detectTargetBootManifest,
   selectVerificationMode,
   type SandboxSession,
+  type TargetContainerSession,
 } from '@shrike/sandbox';
 import {
   resolveMaxTurnsForRole,
@@ -22,6 +25,7 @@ import { runStaticBaseline } from '@shrike/static-engine';
 import { RunStore, atomicWriteJson, atomicWriteText } from '@shrike/store';
 import { runAgentLoop } from './agent-loop';
 import { AgentCoordinator } from './coordinator';
+import { ShrikeEventBus } from './events';
 import { runPatchAndBlindReviewStage } from './patch-stage';
 import { renderMarkdownReport, renderSarifReport } from './report';
 import { classifyAuditUnitTier } from './routing-tier';
@@ -48,6 +52,7 @@ export interface AuditPipelineOptions {
   readonly sandboxFactory?: () => Promise<SandboxSession>;
   readonly enablePatch?: boolean;
   readonly forceDeep?: boolean;
+  readonly eventBus?: ShrikeEventBus;
 }
 
 export interface AuditPipelineResult {
@@ -164,7 +169,11 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
   const runId = opts.runId ?? `run-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}-${crypto.randomUUID().slice(0, 4)}`;
   const runsRoot = resolve(opts.runsDir ?? opts.config.reporting.runsDir);
   const runStore = new RunStore(runsRoot, runId);
-  const coordinator = new AgentCoordinator(runStore);
+  const eventBus = opts.eventBus ?? new ShrikeEventBus({ runId });
+  const detachPersist = eventBus.addPersistSink((ev) => {
+    runStore.appendEvent(ev as unknown as Record<string, unknown>);
+  });
+  const coordinator = new AgentCoordinator(runStore, { eventBus, runId });
   const toolBus = opts.toolBus ?? new ToolBus();
 
   const mode = opts.mode ?? 'deep';
@@ -187,6 +196,7 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
   runStore.saveRunMetadata(meta);
 
   let deferredSandbox: DeferredSandboxSession | null = null;
+  let bootedTarget: TargetContainerSession | null = null;
   if (verifyMode !== 'static-only') {
     const factory =
       opts.sandboxFactory ??
@@ -201,6 +211,19 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
   }
 
   try {
+    eventBus.emit({
+      runId,
+      type: 'run:started',
+      targetPath: absTarget,
+      mode,
+      verifyMode,
+    });
+    eventBus.emit({
+      runId,
+      type: 'stage:changed',
+      stage: 'static',
+      detail: 'Running tree-sitter indexer & static baseline',
+    });
     // Stage 0: Deterministic static baseline & cross-file call-chain slicing
     const baseline = await runStaticBaseline({
       targetPath: absTarget,
@@ -231,6 +254,12 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
     }
 
     // Stage 1: AuditBrief
+    eventBus.emit({
+      runId,
+      type: 'stage:changed',
+      stage: 'brief',
+      detail: `Preparing AuditBrief for ${selectedUnits.length} unit(s)`,
+    });
     let brief: AuditBrief;
     if (opts.briefPath && existsSync(resolve(opts.briefPath))) {
       const absBrief = resolve(opts.briefPath);
@@ -351,6 +380,8 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
           maxBudgetUsd: opts.maxBudgetUsd ?? opts.config.budget.maxUsd,
           maxWallClockSec: opts.config.budget.maxWallClockSecPerAgent,
           submitGraceTurns: opts.config.budget.submitGraceTurns,
+          eventBus,
+          runId,
         });
         await session.close();
         coordinator.setStatus(
@@ -388,6 +419,12 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
     };
 
     const repoFiles = collectRepoFileList(absTarget);
+    eventBus.emit({
+      runId,
+      type: 'stage:changed',
+      stage: 'audit',
+      detail: `Auditing ${selectedUnits.length} unit(s) in ${mode} mode`,
+    });
     const workerPromises: Array<Promise<void>> = [];
     for (const unit of selectedUnits) {
       const unitFiles = new Set([
@@ -402,6 +439,14 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
       const unitPrompt = renderAuditUnitInput(brief, unit, relatedSignals, repoFiles);
       const tierDecision = classifyAuditUnitTier(unit, relatedSignals, {
         forceDeep: opts.forceDeep,
+      });
+      eventBus.emit({
+        runId,
+        type: 'routing:classified',
+        unitId: unit.unitId,
+        entry: unit.entry.symbol,
+        tier: tierDecision.tier,
+        reasons: tierDecision.reasons,
       });
 
       if (tierDecision.tier === 'triage') {
@@ -420,6 +465,12 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
             });
             if (res.escalated) {
               escalatedUnits += 1;
+              eventBus.emit({
+                runId,
+                type: 'routing:escalated',
+                unitId: unit.unitId,
+                reason: res.reason ?? 'Suspected high-value logic/auth/concurrency flaw',
+              });
               await runDeepWorkersForUnit(
                 unit,
                 `${unitPrompt}\n\n[Escalated from sast_triage]: ${res.reason ?? 'Suspected high-value logic/auth/concurrency flaw'}`,
@@ -478,12 +529,44 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
         }
       }
     } else if (deferredSandbox) {
+      eventBus.emit({
+        runId,
+        type: 'stage:changed',
+        stage: 'verify',
+        detail: 'Running dynamic PoC verification in sandbox',
+      });
       const selectedMode = selectVerificationMode({
         targetUrl: opts.liveTargetUrl,
         repoRoot: absTarget,
         preferredStrategy: opts.config.sandbox.preferredDynamicStrategy,
         dockerAvailable: Bun.which('docker') !== null,
       });
+      let effectiveTargetUrl = opts.liveTargetUrl;
+      if (
+        !effectiveTargetUrl &&
+        selectedMode === 'container_boot' &&
+        !opts.sandboxFactory &&
+        detectTargetBootManifest(absTarget)
+      ) {
+        eventBus.emit({
+          runId,
+          type: 'stage:changed',
+          stage: 'verify',
+          detail: `Booting target container from ${absTarget}`,
+        });
+        bootedTarget = await TargetContainerRunner.start({
+          runId,
+          bootRoot: absTarget,
+        });
+        effectiveTargetUrl = bootedTarget.sandboxUrl;
+        eventBus.emit({
+          runId,
+          type: 'stage:changed',
+          stage: 'verify',
+          detail: `Target container ready at ${bootedTarget.hostUrl} (sandbox: ${bootedTarget.sandboxUrl})`,
+        });
+      }
+
       await runDynamicVerificationStage({
         runId,
         repoRoot: absTarget,
@@ -495,12 +578,18 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
         units: baseline.units,
         sandboxSession: deferredSandbox,
         mode: selectedMode,
-        targetBaseUrl: opts.liveTargetUrl,
+        targetBaseUrl: effectiveTargetUrl,
       });
     }
 
     // Stage 4: Isolated Git Worktree patch authoring + independent blind review
     if (opts.enablePatch) {
+      eventBus.emit({
+        runId,
+        type: 'stage:changed',
+        stage: 'patch',
+        detail: 'Authoring & blind-reviewing patches in isolated worktrees',
+      });
       await runPatchAndBlindReviewStage({
         runId,
         repoRoot: absTarget,
@@ -565,6 +654,14 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
       failOn === 'high' ? f.severity === 'high' : f.severity === 'high' || f.severity === 'medium',
     );
     const exitCode = opts.nonInteractive && thresholdMet ? 2 : 0;
+    eventBus.emit({
+      runId,
+      type: 'run:completed',
+      unitsAudited: selectedUnits.length,
+      activeFindings: activeFindings.length,
+      exitCode,
+      reportPaths,
+    });
 
     return {
       runId,
@@ -581,6 +678,11 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
       },
     };
   } catch (err) {
+    eventBus.emit({
+      runId,
+      type: 'run:failed',
+      error: err instanceof Error ? err.message : String(err),
+    });
     runStore.saveRunMetadata({
       ...meta,
       status: 'failed',
@@ -588,8 +690,12 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
     });
     throw err;
   } finally {
+    detachPersist();
     if (deferredSandbox) {
       await deferredSandbox.teardown();
+    }
+    if (bootedTarget) {
+      await bootedTarget.teardown();
     }
     runStore.close();
   }

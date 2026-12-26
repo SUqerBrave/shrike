@@ -440,6 +440,28 @@ export class RunStore {
     return files.map((f) => JSON.parse(readFileSync(join(dir, f), 'utf8')) as PatchReview);
   }
 
+  appendEvent(event: Record<string, unknown>): void {
+    const eventsPath = join(this.stateDir, 'events.jsonl');
+    appendFileSync(eventsPath, `${JSON.stringify(event)}\n`, 'utf8');
+  }
+
+  listEvents(): Array<Record<string, unknown>> {
+    const eventsPath = join(this.stateDir, 'events.jsonl');
+    if (!existsSync(eventsPath)) return [];
+    const lines = readFileSync(eventsPath, 'utf8')
+      .split(/\r?\n/)
+      .filter((l) => l.trim().length > 0);
+    const out: Array<Record<string, unknown>> = [];
+    for (const line of lines) {
+      try {
+        out.push(JSON.parse(line) as Record<string, unknown>);
+      } catch {
+        // Ignore truncated trailing line
+      }
+    }
+    return out;
+  }
+
   close(): void {
     this.db.close();
   }

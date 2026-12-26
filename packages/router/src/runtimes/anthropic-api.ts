@@ -1,4 +1,5 @@
 import type { ProviderConfig } from '@shrike/schema';
+import { resolveProviderAuth, type AuthStore } from '../auth-store';
 import type {
   AgentInputMessage,
   AgentRuntime,
@@ -52,9 +53,11 @@ export function buildAnthropicSystemBlocks(
 export class AnthropicApiRuntime implements AgentRuntime {
   readonly kind = 'direct_api' as const;
   private readonly providers: Readonly<Record<string, ProviderConfig>>;
+  private readonly authStore?: AuthStore;
 
-  constructor(providers: Readonly<Record<string, ProviderConfig>>) {
+  constructor(providers: Readonly<Record<string, ProviderConfig>>, authStore?: AuthStore) {
     this.providers = providers;
+    this.authStore = authStore;
   }
 
   private getProvider(providerId: string): ProviderConfig {
@@ -66,30 +69,34 @@ export class AnthropicApiRuntime implements AgentRuntime {
   async healthCheck(providerId: string): Promise<HealthCheckResult> {
     const started = performance.now();
     const provider = this.getProvider(providerId);
-    const apiKeyEnv = provider.apiKeyEnv ?? 'ANTHROPIC_API_KEY';
-    const apiKey = process.env[apiKeyEnv] ?? '';
-    if (!apiKey) {
+    const auth = resolveProviderAuth(providerId, provider, this.authStore);
+    if (!auth.apiKey) {
       return {
         ok: false,
         latencyMs: Math.round(performance.now() - started),
-        detail: `Missing API key env ${apiKeyEnv}`,
+        detail: auth.detail,
       };
     }
     return {
       ok: true,
       latencyMs: Math.round(performance.now() - started),
-      detail: `API key present (${apiKeyEnv})`,
+      detail: `Authenticated (${auth.detail})`,
     };
   }
 
   async spawnSession(spec: SessionSpec & { providerId: string }): Promise<AgentSession> {
     const provider = this.getProvider(spec.providerId);
-    const apiKeyEnv = provider.apiKeyEnv ?? 'ANTHROPIC_API_KEY';
-    const apiKey = process.env[apiKeyEnv] ?? '';
-    if (!apiKey) {
-      throw new Error(`Missing API key env ${apiKeyEnv} for provider "${spec.providerId}"`);
+    const auth = resolveProviderAuth(spec.providerId, provider, this.authStore);
+    if (!auth.apiKey) {
+      throw new Error(
+        `Missing credentials for provider "${spec.providerId}": ${auth.detail}`,
+      );
     }
-    return new AnthropicApiSession(spec, provider, apiKey);
+    const baseUrl = (auth.baseUrl ?? provider.baseUrl ?? 'https://api.anthropic.com').replace(
+      /\/+$/,
+      '',
+    );
+    return new AnthropicApiSession(spec, provider, auth.apiKey, baseUrl);
   }
 }
 
@@ -101,10 +108,16 @@ class AnthropicApiSession implements AgentSession {
   private readonly spec: SessionSpec;
   private readonly provider: ProviderConfig;
   private readonly apiKey: string;
+  private readonly baseUrl: string;
   private readonly messages: Array<Record<string, unknown>> = [];
   private abortController?: AbortController;
 
-  constructor(spec: SessionSpec & { providerId: string }, provider: ProviderConfig, apiKey: string) {
+  constructor(
+    spec: SessionSpec & { providerId: string },
+    provider: ProviderConfig,
+    apiKey: string,
+    baseUrl?: string,
+  ) {
     this.sessionId = `${spec.agentId}-${Date.now()}`;
     this.providerId = spec.providerId;
     this.modelId = spec.modelId;
@@ -112,6 +125,10 @@ class AnthropicApiSession implements AgentSession {
     this.spec = spec;
     this.provider = provider;
     this.apiKey = apiKey;
+    this.baseUrl = (baseUrl ?? provider.baseUrl ?? 'https://api.anthropic.com').replace(
+      /\/+$/,
+      '',
+    );
   }
 
   async *send(input: AgentInputMessage): AsyncIterable<AgentTurnEvent> {
@@ -142,7 +159,7 @@ class AnthropicApiSession implements AgentSession {
     const started = Date.now();
     const controller = new AbortController();
     this.abortController = controller;
-    const baseUrl = (this.provider.baseUrl ?? 'https://api.anthropic.com').replace(/\/+$/, '');
+    const baseUrl = this.baseUrl;
     const systemBlocks = buildAnthropicSystemBlocks(
       this.spec.systemPrompt,
       this.provider.promptCaching ?? true,

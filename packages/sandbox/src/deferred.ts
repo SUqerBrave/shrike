@@ -31,6 +31,14 @@ export class DeferredSandboxSession implements SandboxSession {
     return this.resolved !== null;
   }
 
+  get resolvedKind(): 'docker' | 'local_harness' | undefined {
+    if (!this.resolved) return undefined;
+    if (this.resolved.kind === 'docker' || this.resolved.kind === 'local_harness') {
+      return this.resolved.kind;
+    }
+    return undefined;
+  }
+
   async resolve(): Promise<SandboxSession> {
     if (this.cancelled) {
       throw new Error(`DeferredSandboxSession "${this.id}" was already torn down`);

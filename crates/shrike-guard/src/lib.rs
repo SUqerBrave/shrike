@@ -91,6 +91,54 @@ fn normalize_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn is_http_route_label(symbol: &str) -> bool {
+    let upper = symbol.trim().to_ascii_uppercase();
+    ["GET ", "POST ", "PUT ", "DELETE ", "PATCH ", "HEAD ", "OPTIONS "]
+        .iter()
+        .any(|p| upper.starts_with(p))
+}
+
+fn extract_symbol_token(raw_symbol: &str) -> Option<&str> {
+    let trimmed = raw_symbol.trim();
+    if trimmed.is_empty() || is_http_route_label(trimmed) {
+        return None;
+    }
+    // Strip trailing parenthetical/Chinese annotations like "show_jobs (JWT 校验)"
+    let before_paren = trimmed
+        .split(['(', '（'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    let last_word = before_paren.split_whitespace().last().unwrap_or(before_paren);
+    let cleaned = last_word
+        .trim_end_matches("()")
+        .trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ':' | ','));
+    let rightmost = cleaned
+        .rsplit("::")
+        .next()
+        .and_then(|s| s.rsplit('.').next())
+        .unwrap_or(cleaned)
+        .trim();
+    if rightmost.is_empty() {
+        None
+    } else {
+        Some(rightmost)
+    }
+}
+
+fn line_looks_like_declaration(line: &str, token: &str) -> bool {
+    if !line.contains(token) {
+        return false;
+    }
+    let t = line.trim();
+    [
+        "def ", "async ", "function ", "class ", "fn ", "func ", "const ", "let ", "var ",
+        "export ", "public ", "private ", "protected ", "@", "=>", "(",
+    ]
+    .iter()
+    .any(|kw| t.contains(kw))
+}
+
 pub fn run_fact_check(repo_root: &str, locations: &[CodeLocation]) -> FactGuardResult {
     let root = Path::new(repo_root);
     let mut issues = Vec::new();
@@ -207,19 +255,28 @@ pub fn run_fact_check(repo_root: &str, locations: &[CodeLocation]) -> FactGuardR
             });
         }
 
-        // Check symbol presence in a generous ±3 line window
-        if !loc.symbol.trim().is_empty() {
+        // Check symbol presence in a local ±3 line window, then fall back to scanning upward for enclosing declaration
+        if let Some(sym_token) = extract_symbol_token(&loc.symbol) {
             let ctx_start = loc.start_line.saturating_sub(4);
             let ctx_end = (loc.end_line + 3).min(lines.len());
             let ctx_text = lines[ctx_start..ctx_end].join("\n");
-            let sym_token = loc.symbol.split_whitespace().last().unwrap_or(&loc.symbol);
-            if !ctx_text.contains(sym_token) && !loc.symbol.starts_with("POST ") && !loc.symbol.starts_with("GET ") {
+            let found_local = ctx_text.contains(sym_token);
+            let found_enclosing = if !found_local {
+                let scan_from = loc.start_line.saturating_sub(1);
+                let scan_to = loc.start_line.saturating_sub(121);
+                (scan_to..scan_from)
+                    .rev()
+                    .any(|idx| line_looks_like_declaration(lines[idx], sym_token))
+            } else {
+                false
+            };
+            if !found_local && !found_enclosing {
                 issues.push(FactGuardIssue {
                     index,
                     file: loc.file.clone(),
                     code: "symbol_not_found".to_string(),
                     message: format!(
-                        "Symbol '{}' not found near lines {}-{} in {}",
+                        "Symbol '{}' not found near lines {}-{} or enclosing declarations in {}",
                         loc.symbol, loc.start_line, loc.end_line, loc.file
                     ),
                     suggested_start_line: None,
@@ -369,6 +426,51 @@ mod tests {
         );
         assert!(!unsafe_path.ok);
         assert_eq!(unsafe_path.issues[0].code, "unsafe_path");
+
+        // Enclosing declaration & parenthetical annotation support (Python)
+        let mut py_lines = vec!["def show_jobs(company_id: int):"];
+        for _ in 0..20 {
+            py_lines.push("    x = 1");
+        }
+        py_lines.push("    return crud.get_jobs(company_id)");
+        fs::write(root.join("main.py"), py_lines.join("\n") + "\n").unwrap();
+
+        let enclosing = run_fact_check(
+            root.to_str().unwrap(),
+            &[CodeLocation {
+                file: "main.py".into(),
+                start_line: 22,
+                end_line: 22,
+                symbol: "show_jobs".into(),
+                snippet: "return crud.get_jobs(company_id)".into(),
+            }],
+        );
+        assert!(enclosing.ok, "expected enclosing symbol ok: {:?}", enclosing.issues);
+
+        let annotated = run_fact_check(
+            root.to_str().unwrap(),
+            &[CodeLocation {
+                file: "main.py".into(),
+                start_line: 22,
+                end_line: 22,
+                symbol: "show_jobs (JWT 解码与归属校验)".into(),
+                snippet: "return crud.get_jobs(company_id)".into(),
+            }],
+        );
+        assert!(annotated.ok, "expected annotated symbol ok: {:?}", annotated.issues);
+
+        let fabricated = run_fact_check(
+            root.to_str().unwrap(),
+            &[CodeLocation {
+                file: "main.py".into(),
+                start_line: 22,
+                end_line: 22,
+                symbol: "nonexistent_handler".into(),
+                snippet: "return crud.get_jobs(company_id)".into(),
+            }],
+        );
+        assert!(!fabricated.ok);
+        assert_eq!(fabricated.issues[0].code, "symbol_not_found");
 
         let _ = fs::remove_dir_all(&root);
     }

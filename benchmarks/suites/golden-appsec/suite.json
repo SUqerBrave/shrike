@@ -16,6 +16,7 @@
       "expectedFiles": ["services/coupon.ts", "dao/coupon.ts"],
       "expectedSymbols": ["redeemCoupon", "markCouponUsed"],
       "cwe": "CWE-362",
+      "healthPath": "/health",
       "tags": ["golden", "pre-fix", "race", "toctou"]
     },
     {
@@ -29,6 +30,7 @@
       "expectedFiles": ["services/coupon.ts", "dao/coupon.ts"],
       "expectedSymbols": ["redeemCoupon", "markCouponUsed"],
       "cwe": "CWE-362",
+      "healthPath": "/health",
       "tags": ["golden", "post-fix", "race", "toctou"]
     },
     {
@@ -42,6 +44,7 @@
       "expectedFiles": ["services/order.ts", "dao/order.ts"],
       "expectedSymbols": ["getOrderDetail", "findOrderById"],
       "cwe": "CWE-639",
+      "healthPath": "/health",
       "tags": ["golden", "pre-fix", "idor", "authz"]
     },
     {
@@ -55,6 +58,7 @@
       "expectedFiles": ["services/order.ts", "dao/order.ts"],
       "expectedSymbols": ["getOrderDetail", "findOrderByIdForUser"],
       "cwe": "CWE-639",
+      "healthPath": "/health",
       "tags": ["golden", "post-fix", "idor", "authz"]
     },
     {
@@ -68,6 +72,7 @@
       "expectedFiles": ["services/refund.ts", "dao/order.ts"],
       "expectedSymbols": ["processRefund", "markOrderRefunded"],
       "cwe": "CWE-840",
+      "healthPath": "/health",
       "tags": ["golden", "pre-fix", "business-logic", "state-machine"]
     },
     {
@@ -81,6 +86,7 @@
       "expectedFiles": ["services/refund.ts", "dao/order.ts"],
       "expectedSymbols": ["processRefund", "markOrderRefunded"],
       "cwe": "CWE-840",
+      "healthPath": "/health",
       "tags": ["golden", "post-fix", "business-logic", "state-machine"]
     },
     {
@@ -94,6 +100,7 @@
       "expectedFiles": ["routes/admin.ts", "services/user.ts"],
       "expectedSymbols": ["updateUserRole"],
       "cwe": "CWE-862",
+      "healthPath": "/health",
       "tags": ["golden", "pre-fix", "bfla", "authz"]
     },
     {
@@ -107,6 +114,7 @@
       "expectedFiles": ["routes/admin.ts", "middleware/auth.ts"],
       "expectedSymbols": ["requireAdmin", "updateUserRole"],
       "cwe": "CWE-862",
+      "healthPath": "/health",
       "tags": ["golden", "post-fix", "bfla", "authz"]
     }
   ]
