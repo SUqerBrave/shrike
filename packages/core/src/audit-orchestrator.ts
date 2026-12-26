@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
 import { ToolBus } from '@shrike/mcp-server';
 import { renderAuditUnitInput, renderAuditorSystemPrompt, type SkillName } from '@shrike/prompts';
 import type { ModelRouter } from '@shrike/router';
@@ -10,6 +10,7 @@ import {
   type SandboxSession,
 } from '@shrike/sandbox';
 import {
+  resolveMaxTurnsForRole,
   type AuditBrief,
   type AuditUnit,
   type Finding,
@@ -62,6 +63,31 @@ export interface AuditPipelineResult {
     readonly triageUnits: number;
     readonly escalatedUnits: number;
   };
+}
+
+function collectRepoFileList(repoRoot: string, maxFiles = 200): string[] {
+  const skip = new Set(['.git', 'node_modules', 'dist', 'target', '.shrike', '__pycache__', '.venv']);
+  const out: string[] = [];
+  const walk = (dir: string): void => {
+    if (out.length >= maxFiles) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (out.length >= maxFiles) break;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (!skip.has(entry.name)) walk(full);
+      } else if (entry.isFile()) {
+        out.push(relative(repoRoot, full).replace(/\\/g, '/'));
+      }
+    }
+  };
+  walk(repoRoot);
+  return out.sort();
 }
 
 function parseSimpleBriefFile(path: string, fallbackUnits: readonly AuditUnit[]): AuditBrief {
@@ -321,8 +347,10 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
             },
           },
           router: opts.router,
-          maxTurns: opts.config.budget.maxTurnsPerAgent,
+          maxTurns: resolveMaxTurnsForRole(opts.config.budget, params.role, mode),
           maxBudgetUsd: opts.maxBudgetUsd ?? opts.config.budget.maxUsd,
+          maxWallClockSec: opts.config.budget.maxWallClockSecPerAgent,
+          submitGraceTurns: opts.config.budget.submitGraceTurns,
         });
         await session.close();
         coordinator.setStatus(
@@ -359,6 +387,7 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
       );
     };
 
+    const repoFiles = collectRepoFileList(absTarget);
     const workerPromises: Array<Promise<void>> = [];
     for (const unit of selectedUnits) {
       const unitFiles = new Set([
@@ -370,7 +399,7 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
       const relatedSignals = baseline.signals.filter(
         (s) => s.scanner !== 'shrike-indexer' && unitFiles.has(s.file),
       );
-      const unitPrompt = renderAuditUnitInput(brief, unit, relatedSignals);
+      const unitPrompt = renderAuditUnitInput(brief, unit, relatedSignals, repoFiles);
       const tierDecision = classifyAuditUnitTier(unit, relatedSignals, {
         forceDeep: opts.forceDeep,
       });

@@ -117,7 +117,7 @@ class AnthropicApiSession implements AgentSession {
   async *send(input: AgentInputMessage): AsyncIterable<AgentTurnEvent> {
     if (input.role === 'user') {
       this.messages.push({ role: 'user', content: input.content });
-    } else {
+    } else if (input.role === 'tool_result') {
       this.messages.push({
         role: 'user',
         content: [
@@ -127,6 +127,15 @@ class AnthropicApiSession implements AgentSession {
             content: input.content,
           },
         ],
+      });
+    } else {
+      this.messages.push({
+        role: 'user',
+        content: input.results.map((r) => ({
+          type: 'tool_result',
+          tool_use_id: r.toolCallId,
+          content: r.content,
+        })),
       });
     }
 

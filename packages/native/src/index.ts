@@ -19,7 +19,7 @@ export function findNativeBinary(name: NativeBinaryName): string | null {
   for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate;
   }
-  return null;
+  return Bun.which(exe);
 }
 
 export function nativeStatus(): Record<NativeBinaryName, { available: boolean; path: string | null }> {

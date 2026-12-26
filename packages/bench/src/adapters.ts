@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { FindingCategory } from '@shrike/schema';
 import { z } from 'zod';
 import {
@@ -8,9 +9,13 @@ import {
   type BenchmarkSuite,
 } from './types';
 
+const PACKAGE_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
+
 export function resolveBuiltinSuitePath(suiteArg: string, repoRoot: string = process.cwd()): string {
   if (suiteArg === 'golden' || suiteArg === 'golden-appsec') {
-    return resolve(repoRoot, 'benchmarks', 'suites', 'golden-appsec', 'suite.json');
+    const localCandidate = resolve(repoRoot, 'benchmarks', 'suites', 'golden-appsec', 'suite.json');
+    if (existsSync(localCandidate)) return localCandidate;
+    return resolve(PACKAGE_REPO_ROOT, 'benchmarks', 'suites', 'golden-appsec', 'suite.json');
   }
   return resolve(repoRoot, suiteArg);
 }

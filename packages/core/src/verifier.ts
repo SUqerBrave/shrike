@@ -1,13 +1,14 @@
 import { ToolBus } from '@shrike/mcp-server';
 import { VerifierUnavailableError, type ModelRouter } from '@shrike/router';
 import { ShrikeProxyClient, type SandboxSession } from '@shrike/sandbox';
-import type {
-  AuditUnit,
-  Finding,
-  ShrikeConfig,
-  VerificationMode,
-  VerificationResult,
-  VerificationTicket,
+import {
+  resolveMaxTurnsForRole,
+  type AuditUnit,
+  type Finding,
+  type ShrikeConfig,
+  type VerificationMode,
+  type VerificationResult,
+  type VerificationTicket,
 } from '@shrike/schema';
 import type { RunStore } from '@shrike/store';
 import { runAgentLoop } from './agent-loop';
@@ -232,8 +233,10 @@ export async function runDynamicVerificationStage(opts: {
           verificationTicket: ticket,
         },
         router: opts.router,
-        maxTurns: opts.config.budget.maxTurnsPerAgent,
+        maxTurns: resolveMaxTurnsForRole(opts.config.budget, 'poc_verifier'),
         maxBudgetUsd: null,
+        maxWallClockSec: opts.config.budget.maxWallClockSecPerAgent,
+        submitGraceTurns: opts.config.budget.submitGraceTurns,
       });
       await session.close();
 

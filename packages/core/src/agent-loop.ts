@@ -9,29 +9,65 @@ export interface AgentLoopOptions {
   readonly router: ModelRouter;
   readonly maxTurns: number;
   readonly maxBudgetUsd?: number | null;
+  readonly maxWallClockSec?: number | null;
+  readonly submitGraceTurns?: number;
 }
 
 export interface AgentLoopResult {
   readonly turns: number;
   readonly completed: boolean;
   readonly finalText: string;
-  readonly stopReason: 'completed_by_tool' | 'done_no_tools' | 'max_turns' | 'budget_exceeded' | 'error';
+  readonly stopReason:
+    | 'completed_by_tool'
+    | 'done_no_tools'
+    | 'max_turns'
+    | 'budget_exceeded'
+    | 'wall_clock_exceeded'
+    | 'error';
   readonly error?: string;
 }
+
+const SUBMISSION_TOOLS = new Set([
+  'submit_finding',
+  'submit_dependency_finding',
+  'submit_verification_result',
+  'submit_patch_review',
+]);
 
 export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopResult> {
   let turns = 0;
   let finalText = '';
-  let pendingInputs: AgentInputMessage[] = [{ role: 'user', content: opts.initialInput }];
+  const pendingInputs: AgentInputMessage[] = [{ role: 'user', content: opts.initialInput }];
   let warned80 = false;
   let warned95 = false;
+  let warnedTurns = false;
+  let warnedFinalTurn = false;
+  let effectiveMaxTurns = opts.maxTurns;
+  let graceUsed = 0;
+  const maxGrace = opts.submitGraceTurns ?? 2;
+  const loopStartedMs = Date.now();
+  const turnWarnThreshold = Math.max(3, Math.ceil(opts.maxTurns * 0.25));
 
   const billing = opts.router.config.providers[opts.session.providerId]?.billing ?? 'metered_usd';
 
-  while (turns < opts.maxTurns) {
-    turns += 1;
+  while (turns < effectiveMaxTurns) {
+    if (
+      opts.maxWallClockSec &&
+      opts.maxWallClockSec > 0 &&
+      Date.now() - loopStartedMs >= opts.maxWallClockSec * 1000
+    ) {
+      return {
+        turns,
+        completed: false,
+        finalText,
+        stopReason: 'wall_clock_exceeded',
+      };
+    }
 
-    // Budget guard (applies to metered_usd providers)
+    turns += 1;
+    const notices: string[] = [];
+
+    // Budget guard (applies to metered_usd providers); warnings ride inline instead of burning a turn
     if (opts.maxBudgetUsd && opts.maxBudgetUsd > 0) {
       const ratio = opts.router.ledger.getTotalUsd() / opts.maxBudgetUsd;
       if (ratio >= 1.0) {
@@ -44,24 +80,11 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
       }
       if (ratio >= 0.95 && !warned95) {
         warned95 = true;
-        pendingInputs.push({
-          role: 'user',
-          content: '[SYSTEM] Budget usage reached 95%. Wrap up immediately and call agent_finish.',
-        });
+        notices.push('[SYSTEM] Budget usage reached 95%. Wrap up immediately and call agent_finish.');
       } else if (ratio >= 0.8 && !warned80) {
         warned80 = true;
-        pendingInputs.push({
-          role: 'user',
-          content: '[SYSTEM] Budget usage reached 80%. Finalize current evidence and prepare to close out.',
-        });
+        notices.push('[SYSTEM] Budget usage reached 80%. Finalize current evidence and prepare to close out.');
       }
-    }
-
-    if (turns === opts.maxTurns - 2 && opts.maxTurns > 4) {
-      pendingInputs.push({
-        role: 'user',
-        content: `[SYSTEM] Only 3 turns remain (turn ${turns}/${opts.maxTurns}). Close remaining surfaces and call agent_finish.`,
-      });
     }
 
     const inputToSend = pendingInputs.shift()!;
@@ -115,10 +138,14 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
     }
 
     let finishedByTool = false;
+    let hadFailedSubmission = false;
+    const turnResults: Array<{ toolCallId: string; name: string; content: string }> = [];
     for (const call of toolCalls) {
       if (call.repairError) {
-        pendingInputs.push({
-          role: 'tool_result',
+        if (SUBMISSION_TOOLS.has(call.name)) {
+          hadFailedSubmission = true;
+        }
+        turnResults.push({
           toolCallId: call.id,
           name: call.name,
           content: JSON.stringify({ success: false, error: call.repairError }),
@@ -132,6 +159,9 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
         name: call.name,
         result,
       });
+      if (SUBMISSION_TOOLS.has(call.name) && result.success !== true) {
+        hadFailedSubmission = true;
+      }
       if (
         (call.name === 'agent_finish' ||
           call.name === 'finish_audit' ||
@@ -143,11 +173,57 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
       ) {
         finishedByTool = true;
       }
-      pendingInputs.push({
-        role: 'tool_result',
+      turnResults.push({
         toolCallId: call.id,
         name: call.name,
         content: JSON.stringify(result),
+      });
+    }
+
+    if (!finishedByTool && turns >= effectiveMaxTurns && hadFailedSubmission && graceUsed < maxGrace) {
+      graceUsed += 1;
+      effectiveMaxTurns += 1;
+      notices.push(
+        `[SYSTEM] Grace turn granted (${graceUsed}/${maxGrace}): fix the validation/Fact Guard error above and re-submit immediately.`,
+      );
+    }
+
+    const remaining = effectiveMaxTurns - turns;
+    if (!finishedByTool && opts.maxTurns > 4) {
+      if (remaining === 1 && !warnedFinalTurn) {
+        warnedFinalTurn = true;
+        notices.push(
+          `[SYSTEM] Final turn remaining (${turns}/${effectiveMaxTurns}). Call submit_finding or agent_finish now.`,
+        );
+      } else if (remaining > 1 && remaining <= turnWarnThreshold && !warnedTurns) {
+        warnedTurns = true;
+        notices.push(
+          `[SYSTEM] ${remaining} turn(s) remaining (${turns}/${effectiveMaxTurns}). Submit validated findings via submit_finding and finish with agent_finish.`,
+        );
+      }
+    }
+
+    if (notices.length > 0 && turnResults.length > 0) {
+      const lastIdx = turnResults.length - 1;
+      const last = turnResults[lastIdx]!;
+      turnResults[lastIdx] = {
+        ...last,
+        content: `${last.content}\n\n${notices.join('\n')}`,
+      };
+    }
+
+    if (turnResults.length === 1) {
+      const only = turnResults[0]!;
+      pendingInputs.push({
+        role: 'tool_result',
+        toolCallId: only.toolCallId,
+        name: only.name,
+        content: only.content,
+      });
+    } else if (turnResults.length > 1) {
+      pendingInputs.push({
+        role: 'tool_results',
+        results: turnResults,
       });
     }
 

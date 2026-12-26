@@ -20,6 +20,9 @@ CLI-First 的防御性白盒代码审计与动态验证框架（TypeScript Contr
 bun install
 cargo build --workspace --offline
 
+# 安装全局 shrike 命令到 ~/.local/bin（之后可在任意目录直接运行 shrike）
+bun run install:local
+
 # 初始化并进入 OMP 风格交互式模型/角色配置器
 bun run shrike init -i
 # 或随时打开配置器

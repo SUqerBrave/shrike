@@ -68,7 +68,15 @@ export type AgentTurnEvent =
 
 export type AgentInputMessage =
   | { readonly role: 'user'; readonly content: string }
-  | { readonly role: 'tool_result'; readonly toolCallId: string; readonly name: string; readonly content: string };
+  | { readonly role: 'tool_result'; readonly toolCallId: string; readonly name: string; readonly content: string }
+  | {
+      readonly role: 'tool_results';
+      readonly results: readonly {
+        readonly toolCallId: string;
+        readonly name: string;
+        readonly content: string;
+      }[];
+    };
 
 export interface AgentSession {
   readonly sessionId: string;

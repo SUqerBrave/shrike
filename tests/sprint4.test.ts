@@ -272,7 +272,9 @@ describe('Stage 4: Patch authoring, independent blind review, SHA-256 guard & CL
       // Extract real SHA-256 from initial prompt text
       if (turn === 2 && isV1) {
         expect(input.role).toBe('tool_result');
-        expect(input.content).toContain('diffSha256 mismatch');
+        if (input.role === 'tool_result') {
+          expect(input.content).toContain('diffSha256 mismatch');
+        }
       }
       if (isV1) {
         const reviewDiff = store.loadPatchDiff('vuln-0001');

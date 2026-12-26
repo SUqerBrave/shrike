@@ -247,7 +247,17 @@ sandbox:
 # ------------------------------------------------------------------------------
 budget:
   maxUsd: null                      # 仅约束 metered_usd Provider；null 表示不限制
-  maxTurnsPerAgent: 40
+  maxTurnsPerAgent: 40              # 兜底默认值（当 maxTurnsByRole 未覆盖时使用）
+  maxTurnsByRole:                   # 按角色分档配额（借鉴 Strix/Shannon）
+    brief_architect: 20
+    sast_triage: 20
+    auditor_deep: 60
+    poc_verifier: 80
+    patch_author: 25
+    patch_reviewer: 15
+    smol: 15
+  maxWallClockSecPerAgent: 600      # 单 Agent 墙钟时间熔断（秒）；null 表示不限制
+  submitGraceTurns: 2               # 最后一轮提交校验失败时自动给予的自纠轮次
   warnThresholds: [0.8, 0.95]
 
 reporting:

@@ -216,7 +216,7 @@ class OpenAICompatSession implements AgentSession {
   async *send(input: AgentInputMessage): AsyncIterable<AgentTurnEvent> {
     if (input.role === 'user') {
       this.messages.push({ role: 'user', content: input.content });
-    } else {
+    } else if (input.role === 'tool_result') {
       const bounded = this.spillManager
         ? this.spillManager.bound(input.content, input.name).content
         : input.content;
@@ -226,6 +226,18 @@ class OpenAICompatSession implements AgentSession {
         name: input.name,
         content: bounded,
       });
+    } else {
+      for (const r of input.results) {
+        const bounded = this.spillManager
+          ? this.spillManager.bound(r.content, r.name).content
+          : r.content;
+        this.messages.push({
+          role: 'tool',
+          tool_call_id: r.toolCallId,
+          name: r.name,
+          content: bounded,
+        });
+      }
     }
 
     this.idRewriter.nextTurn();
@@ -283,6 +295,7 @@ class OpenAICompatSession implements AgentSession {
       model: this.modelId,
       messages: this.messages,
       stream,
+      ...(stream ? { stream_options: { include_usage: true } } : {}),
     };
     if (this.spec.maxOutputTokens) {
       body.max_tokens = this.spec.maxOutputTokens;

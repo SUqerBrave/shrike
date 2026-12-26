@@ -3,8 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { runModelsInteractive } from '../apps/cli/src/commands/models';
-import { classifyAuditUnitTier, runAuditPipeline } from '../packages/core/src';
-import { PolicyToolDeniedError, assertToolAllowed } from '../packages/mcp-server/src';
+import { classifyAuditUnitTier, runAgentLoop, runAuditPipeline } from '../packages/core/src';
+import { PolicyToolDeniedError, ToolBus, assertToolAllowed } from '../packages/mcp-server/src';
 import {
   CONFIG_PROFILES,
   ModelRouter,
@@ -23,10 +23,12 @@ import {
 import {
   ALL_MODEL_ROLES,
   PolicyZoneViolationError,
+  resolveMaxTurnsForRole,
   validatePolicyZoneIsolation,
   type AuditUnit,
   type StaticSignal,
 } from '../packages/schema/src';
+import { RunStore } from '../packages/store/src';
 
 const REPO_ROOT = resolve(import.meta.dir, '..');
 const EXAMPLE_CONFIG = resolve(REPO_ROOT, 'config.example.yml');
@@ -406,5 +408,201 @@ describe('Config writer, presets, and OMP-style interactive shrike models CLI', 
     expect(finalCfg.modelRoles.auditor_deep?.primary).toBe('claude_code/claude-sonnet-4.5');
     expect(finalCfg.modelRoles.sast_triage?.primary).toBe('anthropic_utility/claude-haiku-4.5');
     expect(finalCfg.providers.local_deepseek?.baseUrl).toBe('http://10.0.0.9:8000/v1');
+  });
+});
+
+describe('Turn budgeting, list_files, explicit schema, inline countdown, and grace turns', () => {
+  test('resolveMaxTurnsForRole returns per-role overrides from config.example.yml and falls back cleanly', () => {
+    const { config } = loadConfig(EXAMPLE_CONFIG);
+    expect(resolveMaxTurnsForRole(config.budget, 'auditor_deep')).toBe(60);
+    expect(resolveMaxTurnsForRole(config.budget, 'poc_verifier')).toBe(80);
+    expect(resolveMaxTurnsForRole(config.budget, 'patch_author')).toBe(25);
+    expect(resolveMaxTurnsForRole(config.budget, 'patch_reviewer')).toBe(15);
+    expect(resolveMaxTurnsForRole(config.budget, 'sast_triage')).toBe(20);
+    expect(resolveMaxTurnsForRole(config.budget, 'brief_architect')).toBe(20);
+
+    const stripped = {
+      ...config.budget,
+      maxTurnsByRole: {},
+      maxTurnsPerAgent: 33,
+    };
+    expect(resolveMaxTurnsForRole(stripped, 'auditor_deep')).toBe(33);
+    expect(resolveMaxTurnsForRole(stripped, 'poc_verifier')).toBe(33);
+  });
+
+  test('list_files returns sorted relative files and rejects path traversal; submit_finding exposes full callChain schema', async () => {
+    const repo = makeTempDir('shrike-list-files-');
+    mkdirSync(join(repo, 'routes'), { recursive: true });
+    mkdirSync(join(repo, 'node_modules', 'pkg'), { recursive: true });
+    writeFileSync(join(repo, 'routes', 'a.ts'), 'export const a = 1;\n');
+    writeFileSync(join(repo, 'index.ts'), 'export const main = 1;\n');
+    writeFileSync(join(repo, 'node_modules', 'pkg', 'ignored.js'), 'module.exports = {};\n');
+
+    const store = new RunStore(makeTempDir('shrike-lf-runs-'), 'lf-test');
+    const bus = new ToolBus();
+    const ctx = {
+      repoRoot: repo,
+      runStore: store,
+      units: [],
+      agentId: 'a1',
+      agentName: 'auditor',
+      role: 'auditor_deep' as const,
+      isRoot: false,
+    };
+
+    const ok = await bus.invoke(ctx, 'list_files', {});
+    expect(ok.success).toBe(true);
+    expect(ok.files).toEqual(['index.ts', 'routes/a.ts']);
+
+    const bad = await bus.invoke(ctx, 'list_files', { dir: '../etc' });
+    expect(bad.success).toBe(false);
+
+    const defs = bus.getToolDefinitions('auditor_deep', false);
+    const submitDef = defs.find((d) => d.name === 'submit_finding');
+    expect(submitDef).toBeDefined();
+    const callChainSchema = (submitDef!.parameters.properties as Record<string, any>).callChain;
+    expect(callChainSchema.items.required).toEqual([
+      'file',
+      'startLine',
+      'endLine',
+      'symbol',
+      'role',
+      'snippet',
+    ]);
+    expect(callChainSchema.items.properties.role.enum).toEqual([
+      'entry',
+      'middleware',
+      'control',
+      'sink',
+      'schema',
+    ]);
+    expect(() => assertToolAllowed('poc_verifier', 'list_files')).not.toThrow();
+    expect(() => assertToolAllowed('patch_reviewer', 'list_files')).not.toThrow();
+    store.close();
+  });
+
+  test('runAgentLoop attaches countdown inline, grants grace turn on failed final submit_finding, and enforces wall-clock fuse', async () => {
+    const repo = makeTempDir('shrike-grace-repo-');
+    writeFileSync(join(repo, 'app.ts'), 'export function run() { return 1; }\n');
+    const { config } = loadConfig(EXAMPLE_CONFIG);
+    const bus = new ToolBus();
+    const seenInputs: AgentInputMessage[] = [];
+
+    // 1. Inline countdown + grace turn recovery
+    const store1 = new RunStore(makeTempDir('shrike-grace-runs1-'), 'grace-1');
+    const router1 = new ModelRouter(config);
+    const session1: AgentSession = {
+      sessionId: 's1',
+      providerId: 'mock',
+      modelId: 'mock',
+      policyZone: 'defensive_frontier',
+      async *send(input: AgentInputMessage) {
+        seenInputs.push(input);
+        const turnNum = seenInputs.length;
+        if (turnNum === 1) {
+          yield {
+            type: 'tool_call',
+            payload: { id: 'c1', name: 'list_files', argumentsRaw: '{}', parsedArguments: {} },
+            timestampMs: Date.now(),
+          };
+        } else if (turnNum === 2) {
+          // Final planned turn: submit invalid finding (missing required callChain fields)
+          yield {
+            type: 'tool_call',
+            payload: {
+              id: 'c2',
+              name: 'submit_finding',
+              argumentsRaw: '{}',
+              parsedArguments: { title: 'Bad finding' },
+            },
+            timestampMs: Date.now(),
+          };
+        } else {
+          // Grace turn: finish cleanly
+          yield {
+            type: 'tool_call',
+            payload: {
+              id: 'c3',
+              name: 'agent_finish',
+              argumentsRaw: '{}',
+              parsedArguments: { summary: 'recovered during grace turn' },
+            },
+            timestampMs: Date.now(),
+          };
+        }
+        yield { type: 'done', payload: { finishReason: 'tool_calls', text: '' }, timestampMs: Date.now() };
+      },
+      async cancel() {},
+      async close() {},
+    };
+
+    const res1 = await runAgentLoop({
+      session: session1,
+      initialInput: 'audit app.ts',
+      toolBus: bus,
+      toolContext: {
+        repoRoot: repo,
+        runStore: store1,
+        units: [],
+        agentId: 'a1',
+        agentName: 'auditor',
+        role: 'auditor_deep',
+        isRoot: false,
+      },
+      router: router1,
+      maxTurns: 2,
+      submitGraceTurns: 2,
+    });
+    expect(res1.completed).toBe(true);
+    expect(res1.stopReason).toBe('completed_by_tool');
+    expect(res1.turns).toBe(3); // 2 planned + 1 grace turn
+    expect(seenInputs[2]?.role).toBe('tool_result');
+    if (seenInputs[2]?.role === 'tool_result') {
+      expect(seenInputs[2].content).toContain('Grace turn granted');
+    }
+    store1.close();
+
+    // 2. Wall-clock fuse triggers wall_clock_exceeded
+    const store2 = new RunStore(makeTempDir('shrike-grace-runs2-'), 'wc-1');
+    const router2 = new ModelRouter(config);
+    const session2: AgentSession = {
+      sessionId: 's2',
+      providerId: 'mock',
+      modelId: 'mock',
+      policyZone: 'defensive_frontier',
+      async *send() {
+        await Bun.sleep(40);
+        yield {
+          type: 'tool_call',
+          payload: { id: 'w1', name: 'list_files', argumentsRaw: '{}', parsedArguments: {} },
+          timestampMs: Date.now(),
+        };
+        yield { type: 'done', payload: { finishReason: 'tool_calls', text: '' }, timestampMs: Date.now() };
+      },
+      async cancel() {},
+      async close() {},
+    };
+
+    const res2 = await runAgentLoop({
+      session: session2,
+      initialInput: 'slow loop',
+      toolBus: bus,
+      toolContext: {
+        repoRoot: repo,
+        runStore: store2,
+        units: [],
+        agentId: 'a2',
+        agentName: 'auditor',
+        role: 'auditor_deep',
+        isRoot: false,
+      },
+      router: router2,
+      maxTurns: 20,
+      maxWallClockSec: 0.02,
+    });
+    expect(res2.completed).toBe(false);
+    expect(res2.stopReason).toBe('wall_clock_exceeded');
+    expect(res2.turns).toBe(1);
+    store2.close();
   });
 });

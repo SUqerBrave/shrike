@@ -615,14 +615,49 @@ export function createBuiltinTools(): Record<string, RegisteredTool> {
                 'dependency_cve',
               ],
             },
-            callChain: { type: 'array', items: { type: 'object' } },
+            callChain: {
+              type: 'array',
+              minItems: 1,
+              description: 'Ordered cross-file call chain verified from real source lines.',
+              items: {
+                type: 'object',
+                properties: {
+                  file: { type: 'string', description: 'Relative POSIX path inside repository (no leading slash or ..).' },
+                  startLine: { type: 'integer', minimum: 1, description: '1-indexed start line number.' },
+                  endLine: { type: 'integer', minimum: 1, description: '1-indexed end line number.' },
+                  symbol: { type: 'string', description: 'Function, route, or method name.' },
+                  role: {
+                    type: 'string',
+                    enum: ['entry', 'middleware', 'control', 'sink', 'schema'],
+                    description: 'Node role in the call chain.',
+                  },
+                  snippet: { type: 'string', description: 'Exact source text from startLine..endLine.' },
+                },
+                required: ['file', 'startLine', 'endLine', 'symbol', 'role', 'snippet'],
+              },
+            },
             rootCause: { type: 'string' },
             counterevidenceChecked: { type: 'string' },
             preconditionsToVerify: { type: 'array', items: { type: 'string' } },
             businessImpact: { type: 'string' },
             remediationAdvice: { type: 'string' },
             suggestedPatchSnippet: { type: 'string' },
-            verificationHint: { type: 'object' },
+            verificationHint: {
+              type: 'object',
+              properties: {
+                hypothesisAssertion: { type: 'string' },
+                expectedInvariant: { type: 'string' },
+                entryHint: {
+                  type: 'object',
+                  properties: {
+                    method: { type: 'string' },
+                    path: { type: 'string' },
+                  },
+                  required: ['method', 'path'],
+                },
+              },
+              required: ['hypothesisAssertion', 'expectedInvariant'],
+            },
           },
           required: [
             'title',
@@ -1281,6 +1316,52 @@ export function createBuiltinTools(): Record<string, RegisteredTool> {
           success: true,
           completed: true,
           review,
+        };
+      },
+    },
+
+    list_files: {
+      definition: {
+        name: 'list_files',
+        description:
+          'List repository files (sorted relative paths, skipping build/vendor directories) to inspect project layout without guessing filenames.',
+        parameters: {
+          type: 'object',
+          properties: {
+            dir: {
+              type: 'string',
+              description: 'Optional relative directory path (defaults to "." repository root).',
+            },
+            maxFiles: {
+              type: 'integer',
+              minimum: 1,
+              maximum: 500,
+              description: 'Maximum number of files to return (default 200, max 500).',
+            },
+          },
+        },
+      },
+      handler: async (ctx, rawArgs) => {
+        const rawDir = typeof rawArgs.dir === 'string' ? rawArgs.dir.trim() : '';
+        const absRoot = resolve(ctx.repoRoot);
+        const absDir =
+          rawDir === '' || rawDir === '.' ? absRoot : resolveSafePath(absRoot, rawDir);
+        if (!existsSync(absDir)) {
+          return { success: false, error: `Directory not found: ${rawDir || '.'}` };
+        }
+        const rawMax = typeof rawArgs.maxFiles === 'number' ? Math.floor(rawArgs.maxFiles) : 200;
+        const maxFiles = Math.max(1, Math.min(500, Number.isFinite(rawMax) ? rawMax : 200));
+        const allPaths: string[] = [];
+        walkRepoFiles(absRoot, absDir, allPaths);
+        const relSorted = allPaths
+          .map((p) => relative(absRoot, p).replace(/\\/g, '/'))
+          .sort();
+        return {
+          success: true,
+          dir: rawDir || '.',
+          total: relSorted.length,
+          truncated: relSorted.length > maxFiles,
+          files: relSorted.slice(0, maxFiles),
         };
       },
     },

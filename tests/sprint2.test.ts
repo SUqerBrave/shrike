@@ -263,7 +263,9 @@ describe('End-to-end audit pipeline & confirm re-evaluation', () => {
         if (turn === 2) {
           // Verify the tool_result contains Fact Guard suggestion
           expect(input.role).toBe('tool_result');
-          expect(input.content).toContain('suggestedStartLine');
+          if (input.role === 'tool_result') {
+            expect(input.content).toContain('suggestedStartLine');
+          }
           return [
             {
               type: 'tool_call',

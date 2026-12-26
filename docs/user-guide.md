@@ -26,6 +26,9 @@ Shrike 是一款 CLI 优先的防御性白盒代码审计与动态验证框架�
 ```bash
 bun install
 cargo build --workspace --release --offline   # 若无本地依赖缓存，去掉 --offline
+
+# 可选：安装全局 shrike 命令到 ~/.local/bin（便于在任意业务仓库直接执行 shrike）
+bun run install:local
 ```
 
 完成后可通过体检命令确认环境状态：
@@ -216,6 +219,7 @@ bun run shrike bench compare \
 ## 7. 常见问题排查（FAQ）
 
 - **提示 `PolicyZoneViolationError`**：说明某个角色的 `primary` 或 `fallbackChains` 引用了不同 `policyZone` 的 Provider，或 `poc_verifier` 指向了非 `self_hosted` `openai_compat` 网关。请运行 `bun run shrike models` 检查并调整到同域 Provider。
+- **轮次与防死循环控制（`budget` 配置）**：可在 `config.yml` 通过 `maxTurnsByRole` 按角色分档设置轮次（默认 `auditor_deep: 60`、`poc_verifier: 80`、`patch_author: 25`、`patch_reviewer: 15`、`sast_triage: 20`），并配合 `maxWallClockSecPerAgent: 600`（墙钟熔断）和 `submitGraceTurns: 2`（最后轮提交校验失败自动补轮自纠）。初始 Prompt 自动附带精简文件清单，且所有审计角色均提供只读 `list_files` 工具，减少盲猜文件消耗。
 - **提示 `shrike-indexer` 或 `shrike-guard` 二进制未找到**：请先在仓库根目录执行 `cargo build --workspace --offline`（或 `--release`）。
 - **无 Docker 环境如何先用起来？**：使用 `--verify static-only` 跑完整的静态扫描、AST 切片、多角色白盒审计、事实核验和报告输出；需要动态复现与并发竞态实锤时再构建沙箱镜像（`./scripts/build-sandbox.sh`）。
 - **想看实际省了多少闭源 Token？**：每次审计结束的 `report.json` 中会记录 `costLedger`；用 `shrike bench compare` 则会自动汇总 Frontier 与 Local 的 Token 占比及美元节省百分比。

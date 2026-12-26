@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   BenchmarkRunResultSchema,
   adaptXbowBenchmark,
@@ -14,6 +15,9 @@ import {
 } from '@shrike/bench';
 import { ModelRouter, loadConfig } from '@shrike/router';
 import { atomicWriteJson, atomicWriteText } from '@shrike/store';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(__dirname, '../../../..');
 
 function getFlagValue(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -152,13 +156,13 @@ async function cmdImport(args: string[]): Promise<number> {
       break;
     }
     case 'owasp-crapi': {
-      const catalog = resolve(process.cwd(), 'benchmarks', 'catalogs', 'owasp-crapi.json');
+      const catalog = resolve(REPO_ROOT, 'benchmarks', 'catalogs', 'owasp-crapi.json');
       payload = bindOwaspCatalog(catalog, source, { liveTargetUrl: liveUrl });
       defaultOut = join('benchmarks', 'results', 'owasp-crapi-suite.json');
       break;
     }
     case 'owasp-juice-shop': {
-      const catalog = resolve(process.cwd(), 'benchmarks', 'catalogs', 'owasp-juice-shop.json');
+      const catalog = resolve(REPO_ROOT, 'benchmarks', 'catalogs', 'owasp-juice-shop.json');
       payload = bindOwaspCatalog(catalog, source, { liveTargetUrl: liveUrl });
       defaultOut = join('benchmarks', 'results', 'owasp-juice-shop-suite.json');
       break;

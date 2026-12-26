@@ -2,7 +2,12 @@ import { join } from 'node:path';
 import type { ToolBus } from '@shrike/mcp-server';
 import { renderBlindReviewPrompt } from '@shrike/prompts';
 import type { ModelRouter } from '@shrike/router';
-import type { AuditUnit, PatchReview, ShrikeConfig } from '@shrike/schema';
+import {
+  resolveMaxTurnsForRole,
+  type AuditUnit,
+  type PatchReview,
+  type ShrikeConfig,
+} from '@shrike/schema';
 import type { RunStore } from '@shrike/store';
 import { WorktreeSession, type WorktreeCheckResult } from '@shrike/worktree';
 import { runAgentLoop } from './agent-loop';
@@ -96,8 +101,10 @@ export async function runPatchAndBlindReviewStage(opts: {
           patchChecks: checks,
         },
         router: opts.router,
-        maxTurns: Math.min(12, opts.config.budget.maxTurnsPerAgent),
+        maxTurns: resolveMaxTurnsForRole(opts.config.budget, 'patch_author'),
         maxBudgetUsd: opts.config.budget.maxUsd,
+        maxWallClockSec: opts.config.budget.maxWallClockSecPerAgent,
+        submitGraceTurns: opts.config.budget.submitGraceTurns,
       });
       await authorSession.close();
       opts.coordinator.setStatus(authorId, 'completed');
@@ -184,8 +191,10 @@ export async function runPatchAndBlindReviewStage(opts: {
           patchChecks: checks,
         },
         router: opts.router,
-        maxTurns: 8,
+        maxTurns: resolveMaxTurnsForRole(opts.config.budget, 'patch_reviewer'),
         maxBudgetUsd: opts.config.budget.maxUsd,
+        maxWallClockSec: opts.config.budget.maxWallClockSecPerAgent,
+        submitGraceTurns: opts.config.budget.submitGraceTurns,
       });
       await reviewerSession.close();
 

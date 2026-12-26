@@ -102,7 +102,11 @@ class HarnessSubprocessSession implements AgentSession {
     const promptText =
       input.role === 'user'
         ? input.content
-        : `[TOOL RESULT for ${input.name} (${input.toolCallId})]:\n${input.content}`;
+        : input.role === 'tool_result'
+          ? `[TOOL RESULT for ${input.name} (${input.toolCallId})]:\n${input.content}`
+          : input.results
+              .map((r) => `[TOOL RESULT for ${r.name} (${r.toolCallId})]:\n${r.content}`)
+              .join('\n\n');
 
     const args = this.launchPlan.args.includes('-p')
       ? [...this.launchPlan.args, promptText]

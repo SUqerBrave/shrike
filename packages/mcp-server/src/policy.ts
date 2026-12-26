@@ -16,6 +16,7 @@ export class PolicyToolDeniedError extends Error {
 }
 
 const STATIC_READ_TOOLS = [
+  'list_files',
   'read_file',
   'rg_search',
   'ast_query',
@@ -89,6 +90,7 @@ export function getAllowedTools(
     case 'poc_verifier':
       return [
         'get_audit_brief',
+        'list_files',
         'read_file',
         'rg_search',
         'ast_query',
@@ -106,7 +108,7 @@ export function getAllowedTools(
         'agent_finish',
       ];
     case 'patch_reviewer':
-      return ['get_audit_brief', 'read_file', 'get_finding', 'submit_patch_review', 'agent_finish'];
+      return ['get_audit_brief', 'list_files', 'read_file', 'get_finding', 'submit_patch_review', 'agent_finish'];
     case 'smol':
       return [];
   }

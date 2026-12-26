@@ -318,6 +318,7 @@ describe('Stage 3.5: Closed-loop dynamic verification with Rust shrike-proxy', (
 
         // Turn 2: inspect real burst result from Rust shrike-proxy!
         expect(input.role).toBe('tool_result');
+        if (input.role !== 'tool_result') throw new Error('expected tool_result');
         const payload = JSON.parse(input.content) as {
           success: boolean;
           burst: { statusCounts: Record<string, number>; exchangeIds: string[] };

@@ -97,6 +97,7 @@ export function renderAuditUnitInput(
   brief: AuditBrief,
   unit: AuditUnit,
   relatedSignals: readonly StaticSignal[] = [],
+  repoFiles: readonly string[] = [],
 ): string {
   const roles = brief.rolesAndPermissions
     .map((r) => `  - **${r.role}** [${r.certainty}]: ${r.allowedActions.join(', ')}（约束：${r.scopeConstraint}）`)
@@ -130,7 +131,15 @@ export function renderAuditUnitInput(
           .join('\n')}\n`
       : '';
 
-  return `## 1. 业务背景与安全假设
+  const fileInventorySection =
+    repoFiles.length > 0
+      ? `## 0. 仓库文件清单（共 ${repoFiles.length} 个文件${repoFiles.length > 80 ? '，已截断前 80 个，更多请调用 list_files' : ''}）\n${repoFiles
+          .slice(0, 80)
+          .map((f) => `- \`${f}\``)
+          .join('\n')}\n\n`
+      : '';
+
+  return `${fileInventorySection}## 1. 业务背景与安全假设
 - **模块功能**：${brief.moduleOverview}
 - **角色与权限**：
 ${roles || '  - [inferred] 待确认'}

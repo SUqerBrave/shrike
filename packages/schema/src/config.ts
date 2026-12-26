@@ -172,9 +172,24 @@ export type SandboxConfig = z.infer<typeof SandboxConfigSchema>;
 export const BudgetConfigSchema = z.object({
   maxUsd: z.number().positive().nullable().default(null),
   maxTurnsPerAgent: z.number().int().positive().default(40),
+  maxTurnsByRole: z.record(z.string(), z.number().int().positive()).default({}),
+  maxWallClockSecPerAgent: z.number().positive().nullable().default(null),
+  submitGraceTurns: z.number().int().nonnegative().default(2),
   warnThresholds: z.array(z.number().gt(0).lt(1)).default([0.8, 0.95]),
 });
 export type BudgetConfig = z.infer<typeof BudgetConfigSchema>;
+
+export function resolveMaxTurnsForRole(
+  budget: BudgetConfig,
+  role: ModelRole,
+  _mode?: 'quick' | 'standard' | 'deep',
+): number {
+  const override = budget.maxTurnsByRole?.[role];
+  if (typeof override === 'number' && Number.isFinite(override) && override > 0) {
+    return override;
+  }
+  return budget.maxTurnsPerAgent;
+}
 
 export const ReportingConfigSchema = z.object({
   runsDir: z.string().min(1).default('.shrike/runs'),
