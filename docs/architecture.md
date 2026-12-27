@@ -1,12 +1,16 @@
 # Shrike 总体架构与核心工作流规范
 
-> **版本**：v0.1 Design Baseline  
+> **代码基线**：[9368078](https://github.com/SUqerBrave/shrike/tree/9368078)。第 4 节展示设计流程，第 7 节列出该版本的 CLI 行为。未合入的变更单列在[实施计划](plan.md)。
+>
 > **定位**：CLI-First 的防御性白盒代码审计与动态验证框架（TypeScript Control Plane + Rust 加速层 + OMP 风格多模型路由）
 
 ## 文档导航
 
 | 文档 | 说明 |
 | :--- | :--- |
+| [user-guide.md](user-guide.md) | 安装、配置、命令与排障 |
+| [tui-and-webui.md](tui-and-webui.md) | 终端交互、历史会话和 WebUI 规划 |
+| [plan.md](plan.md) | 已发布基线和本地开发进度 |
 | [architecture.md](./architecture.md) | 总体架构、TS + Rust 分工、6 阶段流水线、状态机、落盘契约与 CLI 规范（本文） |
 | [model-router.md](./model-router.md) | OMP 风格 `modelRoles` 路由、`policyZone` 硬隔离、统一 `AgentRuntime` 与 DeepSeek `TurnGuard` |
 | [sandbox-protocol.md](./sandbox-protocol.md) | Strix vs Shannon 沙箱取舍、Docker 工程防坑、Rust `shrike-proxy` 与三模动态验证协议 |
@@ -36,19 +40,21 @@ Shrike 旨在结合前沿闭源模型的**跨文件深度推理与代码加固�
 
 ## 2. 技术栈与 TS + Rust 加速层分工
 
-遵循“**TypeScript 掌控编排与生态，Rust 只做有 10x 性能或底层能力收益的确定性模块**”的原则。
+Bun 进程负责调度与状态管理，Rust 工作区构建三个独立可执行文件。
 
 ### 2.1 TypeScript Control Plane 层
-- **运行时与工具链**：`Node 22+`（兼容 `Bun`）、`TypeScript 5.8+`（strict ESM）、`pnpm workspace`、`Zod v4`、`oxlint` / `oxfmt`、`Vitest`。
+- **运行时与工具链**：Bun workspaces、TypeScript strict ESM、Zod 3、Bun Test 和 Cargo workspace。脚本见 [package.json](../package.json)。
 - **核心职责**：CLI 入口与流式终端输出、OMP 风格 `ModelRouter`、4 类 `AgentRuntime` 适配、`AgentCoordinator` 多 Agent 编排、SQLite Durable 会话与 Run Artifacts 持久化、MCP Server 工具总线、Prompt 1/2 模板渲染、Git Worktree 调度、Markdown / JSON / SARIF 报告生成。
 
 ### 2.2 Rust 加速层（`crates/`）
 
-| Crate | 交付形态 | 核心职责 | 选择 Rust 的原因 |
-| :--- | :--- | :--- | :--- |
-| `shrike-indexer` | 宿主机 `napi-rs` 原生插件（`@shrike/native`） | 基于 `ignore` + `tree-sitter` + `ast-grep-core` 的高速源码扫描、入口/中间件/Sink 提取、跨文件调用链切片（`AuditUnit`）与兄弟写路径关联 | 十万行仓库百毫秒级完成切片，相比纯 TS AST 遍历提速 20~50x |
-| `shrike-guard` | 宿主机 `napi-rs` 原生插件（`@shrike/native`） | 确定性 **Fact Guard**（核验 `file:startLine-endLine`、函数名、代码片段指纹）、**Compliance Guard**（禁 Exploit 规则与凭据脱敏） | 每次 `submit_finding` 同步毫秒级校验，消除 LLM 行号幻觉 |
-| `shrike-proxy` | 容器内 `musl` 静态单文件二进制 | 透明 MITM HTTP/HTTPS 录制代理（签发不可伪造 `exchange_id`）+ **微秒级并发竞态引擎**（HTTP/1.1 Last-Byte Sync / HTTP/2 Single-Packet Attack） | 启动 <50ms、内存 <20MB（替代 Caido）；微秒级并发同步释放远超 Python `asyncio` |
+| Crate | 交付形态 | 职责 |
+| --- | --- | --- |
+| `shrike-indexer` | 宿主机可执行文件 | 使用 Tree-sitter 构建静态索引，输出 JSON |
+| `shrike-guard` | 宿主机可执行文件 | 检查源码引用和报告字段 |
+| `shrike-proxy` | 容器构建阶段编译的可执行文件 | 沙箱代理组件，设计范围见[沙箱协议](sandbox-protocol.md) |
+
+[`@shrike/native`](../packages/native/src/index.ts) 通过子进程调用宿主机程序，依次检查 `SHRIKE_NATIVE_BIN_DIR`、`target/release`、`target/debug` 和 PATH。
 
 ---
 
@@ -59,7 +65,7 @@ Shrike 旨在结合前沿闭源模型的**跨文件深度推理与代码加固�
 ```mermaid
 flowchart TB
     CLI["apps/cli (shrike CLI: audit / brief / confirm / resume / patch / router)"]
-    FutureUI["未来扩展: Web Workbench / TUI / Desktop (通过同一 EventBus 接入)"]
+    TUI["packages/tui (终端会话与事件展示)"]
 
     subgraph CP["Control Plane 核心层 (TypeScript)"]
         Orch["packages/core (Orchestrator / AgentCoordinator / Lifecycle / Dedupe / SARIF)"]
@@ -77,18 +83,18 @@ flowchart TB
     end
 
     subgraph Rust["Rust 加速层 (crates/*)"]
-        Indexer["shrike-indexer (napi-rs: AST 与调用链切片)"]
-        Guard["shrike-guard (napi-rs: Fact Guard & Compliance Guard)"]
-        Proxy["shrike-proxy (musl 二进制: MITM 录制 + Last-Byte Sync)"]
+        Indexer["shrike-indexer (CLI: AST 与调用链切片)"]
+        Guard["shrike-guard (CLI: Fact Guard & Compliance Guard)"]
+        Proxy["shrike-proxy (容器代理组件)"]
     end
 
     subgraph Engines["双引擎执行层"]
         Static["packages/static-engine (opengrep / ast-grep / gitleaks / trivy)"]
-        Sandbox["packages/sandbox (Dockerode / DeferredSandboxSession / 三模验证)"]
+        Sandbox["packages/sandbox (Docker CLI / DeferredSandboxSession / 三模验证)"]
     end
 
     CLI <-->|"EventBus / Local API"| Orch
-    FutureUI -.->|"预留接口"| Orch
+    TUI -->|"事件订阅"| Orch
     Orch --> Store
     Orch --> Prompts
     Orch --> Static
@@ -111,31 +117,36 @@ flowchart TB
 
 ```text
 shrike/
-├── package.json                       # pnpm workspace + TS 工具链 (oxlint / oxfmt / vitest)
+├── package.json                       # Bun workspaces + TypeScript + Bun Test
 ├── Cargo.toml                         # Rust workspace (crates/*)
 ├── config.example.yml                 # OMP 风格 modelRoles / policyZones / sandbox 配置模板
 ├── docs/
+│   ├── user-guide.md
+│   ├── tui-and-webui.md
+│   ├── plan.md
 │   ├── architecture.md                # 本文：总体架构、流水线、状态机与 CLI 规范
 │   ├── model-router.md                # 模型路由、PolicyZone 隔离与 TurnGuard 规范
 │   ├── sandbox-protocol.md            # 动态沙箱、shrike-proxy 与三模验证规范
 │   └── mcp-tools-contract.md          # 内部 MCP 工具契约、防幻觉校验与 Prompt 模板
 ├── crates/
-│   ├── shrike-indexer/                # napi-rs: tree-sitter + ignore 跨文件调用链切片器
-│   ├── shrike-guard/                  # napi-rs: file:line 事实核验 + 合规/凭据过滤
-│   └── shrike-proxy/                  # musl 静态二进制: MITM 录制代理 + 并发竞态引擎
+│   ├── shrike-indexer/                # CLI: tree-sitter 跨文件调用链切片器
+│   ├── shrike-guard/                  # CLI: file:line 事实核验 + 合规/凭据过滤
+│   └── shrike-proxy/                  # 容器代理组件
 ├── packages/
-│   ├── schema/                        # Zod v4 共享契约 (AuditBrief / Finding / Ticket / Coverage)
-│   ├── native/                        # napi-rs TS 绑定封装 (@shrike/native)
+│   ├── schema/                        # Zod 3 共享契约 (AuditBrief / Finding / Ticket / Coverage)
+│   ├── native/                        # Rust 子进程桥接 (@shrike/native)
 │   ├── router/                        # Role Router / PolicyZoneGuard / 4 类 Runtime / TurnGuard
 │   ├── store/                         # SQLite 会话、Run Artifacts 原子写、断点续跑
 │   ├── static-engine/                 # @shrike/native + opengrep / gitleaks / trivy 归一化
-│   ├── sandbox/                       # Dockerode + DeferredSandboxSession + shrike-proxy SDK
+│   ├── sandbox/                       # Docker CLI + DeferredSandboxSession + shrike-proxy SDK
 │   ├── worktree/                      # Git Worktree 隔离 Patch + lint/typecheck/test 执行器
 │   ├── mcp-server/                    # 内部 MCP 工具总线（按 PolicyZone + 阶段裁剪白名单）
 │   ├── prompts/                       # Prompt 1 / Prompt 2 / Blind Review + Skills 模板库
+│   ├── tui/                           # 终端界面和会话历史
+│   ├── bench/                         # 评测与对比
 │   └── core/                          # Orchestrator / AgentCoordinator / 去重 / 报告与 SARIF
 ├── apps/
-│   └── cli/                           # shrike CLI（短期唯一前端）
+│   └── cli/                           # shrike CLI 和 TUI 启动入口
 └── containers/
     ├── Dockerfile                     # Debian-slim 沙箱镜像（预装 shrike-proxy 与静动工具链）
     └── docker-entrypoint.sh           # UID 映射 + shrike-proxy 自启 + CA 注入 + proxy env
@@ -144,6 +155,8 @@ shrike/
 ---
 
 ## 4. 端到端 6 阶段审计与加固流水线
+
+下图是阶段职责示意。实际执行受配置、候选结果和运行环境影响。基线中 `brief` 与 `confirm` 可以独立执行，图中的人工步骤并非每次运行都会弹出的提示。
 
 ```mermaid
 sequenceDiagram
@@ -236,11 +249,11 @@ stateDiagram-v2
 
 ## 6. Run Artifacts 落盘契约
 
-每次执行生成独立目录 `.shrike/runs/<run-id>/`，所有状态原子写入（先写临时文件再 `rename`），保障任意时刻中断后均可通过 `shrike resume` 无损恢复：
+默认运行目录为 `.shrike/runs/<run-id>/`，可用 `--runs-dir` 指定父目录。下列文件随阶段、数据和输出格式按需产生。单个文件通过临时文件重命名写入，多个文件之间没有统一事务。
 
 ```text
 .shrike/runs/<run-id>/
-├── run.json                        # 目标、模式、配置快照、各 Role 耗时/Token/USD 成本统计
+├── run.json                        # 目标、运行模式、状态和时间戳
 ├── audit_brief.md                  # Prompt 2 §1：业务背景、角色、信任边界（含 [inferred]/[verified]）
 ├── audit_brief_amendments.jsonl    # Append-only 的假设修正日志
 ├── static/
@@ -248,7 +261,9 @@ stateDiagram-v2
 │   └── call_chains.json            # shrike-indexer 生成的跨文件 AuditUnit[] 与兄弟写路径索引
 ├── state/
 │   ├── agents.json                 # Agent Graph 拓扑与运行状态快照
-│   ├── sessions.db                 # SQLite：Agent 完整消息历史、工具调用与事件流（支持 resume）
+│   ├── sessions.db                 # SQLite：运行、Agent、消息及审计结果
+│   ├── audit_brief.json            # 结构化简报
+│   ├── events.jsonl                # 按行记录的运行事件
 │   └── preconditions.json          # 聚类的「需人工确认的前置条件」清单与确认态
 ├── findings/
 │   └── vuln-0001.json              # 单个 Finding 完整结构（调用链、根因、反证、验证引用）
@@ -261,7 +276,8 @@ stateDiagram-v2
 │   ├── vuln-0001.diff              # 独立 Worktree 生成并通过盲审的最小 Patch
 │   └── vuln-0001.review.json       # 单测检查日志 + 异构盲审决策与理由
 ├── coverage.json                   # 覆盖率账本（agent_reported 安全点 + machine_observed 盲区）
-├── report.md                       # 严格按 Prompt 1 Output Format 渲染的防御性审计报告
+├── report.md                       # Markdown 报告
+├── report.json                     # 结构化报告，字段依生成命令而异
 └── report.sarif                    # 标准 SARIF 2.1.0（供 GitHub Security / GitLab CI 消费）
 ```
 
@@ -273,13 +289,17 @@ stateDiagram-v2
 
 | 命令 | 核心参数 | 用途 |
 | :--- | :--- | :--- |
-| `shrike init` | `[--force]` | 生成 `~/.shrike/config.yml` 与项目级 `.shrike/` 模板 |
-| `shrike doctor` | `[--json]` | 校验 Docker、`shrike-proxy` 镜像、`opengrep`/`ast-grep`/`gitleaks`/`trivy` 与原生插件状态 |
-| `shrike router test` | `[--role <name>]` | 逐一探测每个 `modelRole` 连通性，并校验 `policyZone` 硬隔离规则不会跨区回退 |
-| `shrike brief <path>` | `--out <file>` / `--mode quick\|deep` | 仅执行 Stage 0 + Stage 1，生成可供人工提前审阅修订的 `AuditBrief` |
+| `shrike init` | `[-i]`、`[--force]` | 写入当前目录的 `.shrike/config.yml`，可选择启动交互配置 |
+| `shrike doctor` | `[--json]` | 检查配置及可执行文件路径，不验证 Docker 服务、镜像或模型连通性 |
+| `shrike router test` | `[--role <name>] [--live] [--json]` | 默认检查路由配置，`--live` 才发起在线探测 |
+| `shrike brief <path>` | `[--out <file>] [--offline]` | 生成可供人工审阅的简报 |
 | `shrike audit` | 见下表 | 执行完整 6 阶段审计与（可选）动态验证、Patch 生成 |
-| `shrike confirm <run-id>` | `[--auto-export]` | 交互式逐条确认 `preconditions.json` 中的外部假设，写回 `AuditBrief` 并对受影响候选增量重判 |
-| `shrike resume [run-id]` | `[--max-budget <usd>]` | 从 SQLite `sessions.db` 与 `agents.json` 恢复未完成的审计运行 |
+| `shrike confirm <run-id>` | `[--set <id>=<status>]` | 确认外部假设并更新报告 |
+| `shrike resume [run-id]` | `[--runs-dir <dir>] [--config <path>]` | 基线仅支持后续处理及重新生成报告，不保证补跑中断的任务 |
+| `shrike tui` | `[--tab <name>]` | 打开[终端工作台](tui-and-webui.md) |
+| `shrike models`、`shrike config` | `[--config <path>]` | 查看和修改模型配置 |
+| `shrike login`、`shrike logout`、`shrike auth` | 见[使用指南](user-guide.md) | 管理本机凭据 |
+| `shrike bench` | 见[评测说明](../benchmarks/README.md) | 运行评测、导入结果和生成对比报告 |
 | `shrike patch list <run-id>` | `[--status approved\|withheld]` | 列出生成的 Patch 状态与检查结果 |
 | `shrike patch diff <run-id> <finding-id>` | — | 查看指定漏洞的最小 Diff、单测日志与盲审意见 |
 | `shrike patch apply <run-id> <finding-id>` | `[--dry-run]` | 将已通过盲审（`PatchApproved`）的 Diff 应用到当前工作区 |
@@ -288,36 +308,33 @@ stateDiagram-v2
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `-t, --target <target>` | 必填（可重复） | 本地源码目录、Git 仓库路径，或授权动态测试 URL（如 `https://staging.internal.app`） |
-| `--openapi <path>` | — | OpenAPI / Swagger / Postman 契约文件，辅助静态入口对齐与动态接口覆盖 |
+| `-t, --target <target>` | 需要本地目录 | 可重复指定，单独提供 URL 不能替代源码目录 |
 | `--brief <path>` | — | 注入已人工确认的 `AuditBrief`（跳过 Stage 1 自动推断或仅作增量核验） |
-| `--entry <spec>` | — | 定向追踪调用链，格式 `"file:fn -> file:fn"`（如 `"routes/order.ts:payCallback -> dao/order.ts:updateStatus"`） |
-| `--scope <mode>` | `auto` | `auto`（CI 下自动开启 diff）/ `diff`（PR 增量）/ `full`（全量） |
-| `--diff-base <ref>` | 仓默认分支 | `--scope diff` 时的对比基准（如 `origin/main`） |
+| `--entry <spec>` | — | 按单元 ID 或文件、符号等字段匹配，不解析完整调用链表达式 |
+| `--scope <mode>` | `auto` | 支持 `auto`、`diff`、`full`。仅显式 `diff` 进入 Git 差异过滤 |
+| `--diff-base <ref>` | `HEAD` | Git 差异比较的基准 |
 | `--mode <depth>` | `deep` | `quick` / `standard` / `deep` |
-| `--verify <mode>` | `auto` | `auto`（按环境选择三模）/ `dynamic`（强制动态验证）/ `static-only`（仅静态深审） |
+| `--verify <mode>` | `static-only` | 基线 CLI 支持 `auto`、`dynamic`、`static-only`，与配置模板中的默认值存在差异 |
 | `--patch` | `false` | 审计结束后自动在独立 Git Worktree 生成 Patch 并执行异构盲审 |
-| `--max-budget <usd>` | 无上限 | Direct API USD 预算上限，接近时发送收尾提示，达到后优雅暂停支持 `resume` |
+| `--max-budget <usd>` | `budget.maxUsd` | 按量计费预算，基线不保证跨调用累计 |
 | `-n, --non-interactive` | `false` | Headless CI 模式（无交互提示，完成后自动退出） |
 | `--fail-on <severity>` | `high` | Headless 模式下命中达到或高于该严重度（`high` / `medium`）的缺陷时返回退出码 `2` |
 | `--format <list>` | `md,json` | 报告格式组合：`md`、`json`、`sarif` |
-| `--config <path>` | `~/.shrike/config.yml` | 指定自定义配置文件 |
+| `--config <path>` | 见[查找顺序](../packages/router/src/config-loader.ts) | 显式路径优先，其次为项目配置、用户配置和当前目录的示例文件 |
 
 ### 7.3 标准退出码（Exit Codes）
 
 | 退出码 | 含义 | 适用场景 |
 | :--- | :--- | :--- |
 | `0` | 成功完成，且无命中 `--fail-on` 阈值的缺陷 | 正常审计或 CI 门禁通过 |
-| `1` | 运行时错误、配置非法、依赖缺失或预算超限未完成 | 需要排查日志或使用 `shrike resume` 续跑 |
-| `2` | Headless 模式下发现达到或高于 `--fail-on` 严重度的缺陷 | GitHub Actions / GitLab CI 阻断合并 |
+| `1` | 命令失败 | 检查参数、依赖和错误日志 |
+| `2` | 非交互审计命中严重度阈值 | 阻断合并 |
+
+> [!WARNING]
+> 在基线版本中，部分任务失败时整体仍可能返回 0，`resume` 也不会重新判断严重度。请同时核对任务状态和报告。[开发版变更](plan.md)另行记录了新增退出码和门禁修复。
 
 ---
 
-## 8. 4 个 Sprint 渐进式实施路线图
+## 8. 实施进度
 
-| Sprint | 交付范围 | 验收里程碑 |
-| :--- | :--- | :--- |
-| **Sprint 1：骨架 + Router + 静态切片** | 初始化 pnpm + Cargo Monorepo；实现 `packages/schema`、`packages/router`（Direct API + Local OpenAI-Compat + `TurnGuard` + `PolicyZone` 硬隔离）、`crates/shrike-indexer`（`napi-rs`）与 `shrike router test` / `shrike brief` | 一条命令验证闭源模型与本地 `deepseek-flash-1214` 路由隔离，并对真实仓库毫秒级输出 `call_chains.json` 与 `audit_brief.md` |
-| **Sprint 2：闭源白盒审计闭环 + CLI** | 实现 `AgentCoordinator`、`packages/mcp-server`（只读审计工具）、`crates/shrike-guard`（Fact Guard）、`coverage.json`、`preconditions.json`、`shrike audit --verify static-only` 与 `shrike confirm` | 完成三类专项深审，产出严格对齐 Prompt 1 格式的 `report.md`、`coverage.json` 与零幻觉行号校验 |
-| **Sprint 3：Docker 沙箱 + `shrike-proxy` + DeepSeek 验证** | 实现 `crates/shrike-proxy`（musl MITM 录制 + Last-Byte Sync 并发竞态）、精简沙箱镜像、`DeferredSandboxSession`、`VerificationTicket` 交接与三模验证 | 对含 IDOR + 并发竞态的靶场项目，实现“闭源发现 → DeepSeek 1214 实锤 → 误报自动降级 `RuledOut`” |
-| **Sprint 4：BYOS Harness + Worktree 加固 + CI** | 接入 Claude Code / Codex JSON-RPC/ACP BYOS 驱动；实现 `packages/worktree` 隔离 Patch + 仓库单测验证 + 异构闭源盲审 + `shrike resume` + SARIF 2.1.0 | 跑通“发现 → 实锤 → 隔离 Patch → 盲审通过 → `shrike patch apply`”，接入 CI PR 增量卡点 |
+[实施计划](plan.md)按优先级记录运行可靠性、模块拆分、性能指标和产品化工作，并列出本地测试与远端验证的区别。

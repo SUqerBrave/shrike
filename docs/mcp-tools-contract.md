@@ -7,19 +7,21 @@
 Shrike 中所有 Agent（无论走 BYOS Harness、Direct API 还是自托管 `deepseek-flash-1214`）都通过同一套结构化内部工具总线（`packages/mcp-server`）与 Control Plane 通信：
 
 1. **按 `PolicyZone` 与阶段严格裁剪工具白名单**：闭源审计阶段绝不可见沙箱执行工具，沙箱验证模型绝不可改写缺陷报告或操作宿主机 Worktree。
-2. **先核验再入库**：所有缺陷与覆盖率写入均经过确定性 `shrike-guard` 核验，阻止行号幻觉、未闭合安全点与违背防御导向的内容。
-3. **Schema 单一事实源**：全部工具入参/出参定义统一收口在 `packages/schema`（Zod v4），自动生成 MCP JSON Schema、TS 类型与文档校验规则。
+2. **核验范围**。源码引用和报告合规性检查由对应的提交处理器触发。覆盖率、简报等记录按各自的数据契约校验。
+3. **契约来源**。[共享类型](../packages/schema/src/audit.ts)使用 Zod 3。工具参数描述与执行代码位于[工具注册模块](../packages/mcp-server/src/tools.ts)。下文的 TypeScript 片段用于说明设计，完整签名以代码为准。
 
 ---
 
 ## 2. 工具权限矩阵
+
+下表概括主要角色。实际可见工具由[角色权限](../packages/mcp-server/src/policy.ts)、已注册实现和[运行时条件](../packages/mcp-server/src/bus.ts)共同决定。仅在策略中列名不代表已实现。具体文件访问边界还取决于工作目录与运行环境。
 
 | 工具分组 | 工具名 | `brief_architect` | `auditor_deep` | `poc_verifier` (`sandbox_verifier`) | `patch_author` | `patch_reviewer` (盲审) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **安全假设 (Prompt 2)** | `get_audit_brief` | ✅ | ✅ | 只读 | ✅ | 只读 |
 | | `save_audit_brief` | ✅ | ❌ | ❌ | ❌ | ❌ |
 | | `amend_audit_brief` | ✅ | ✅ | ❌ | ❌ | ❌ |
-| **静态检索与切片** | `read_file` | ✅ | ✅ | 沙箱只读 | Worktree 只读 | 只读数据包 |
+| **静态检索与切片** | `list_files` / `read_file` | ✅ | ✅ | 只读 | 只读 | 只读 |
 | | `rg_search` | ✅ | ✅ | 沙箱只读 | Worktree | ❌ |
 | | `ast_query` | ✅ | ✅ | 沙箱只读 | Worktree | ❌ |
 | | `get_call_chain` | ✅ | ✅ | ❌ | ✅ | ❌ |
@@ -29,7 +31,8 @@ Shrike 中所有 Agent（无论走 BYOS Harness、Direct API 还是自托管 `de
 | | `list_coverage` | ✅ | ✅ | ❌ | ❌ | ❌ |
 | **缺陷与前置条件** | `submit_finding` | ❌ | ✅ | ❌ | ❌ | ❌ |
 | | `update_finding` | ❌ | ✅ | ❌ | ❌ | ❌ |
-| | `list_findings` / `get_finding` | ❌ | ✅ | ❌ | ✅ | 仅目标 Finding |
+| | `list_findings` | ❌ | ✅ | ❌ | ✅ | ❌ |
+| | `get_finding` | ❌ | ✅ | ❌ | ✅ | ✅ |
 | | `register_precondition` | ✅ | ✅ | ❌ | ❌ | ❌ |
 | **沙箱动态验证** | `sandbox_exec` | ❌ | ❌ | ✅ | ❌ | ❌ |
 | | `proxy_list_requests` / `proxy_view_request` | ❌ | ❌ | ✅ | ❌ | ❌ |
@@ -43,7 +46,7 @@ Shrike 中所有 Agent（无论走 BYOS Harness、Direct API 还是自托管 `de
 | | `worktree_run_checks` | ❌ | ❌ | ❌ | ✅ | ❌ |
 | | `submit_patch_review` | ❌ | ❌ | ❌ | ❌ | ✅ |
 
-> **说明**：`smol` 角色不暴露自主工具集，仅由 Control Plane 直接发起结构化单轮调用（如语义去重、标题规范化、前置条件聚类）。
+> **其他角色**：`smol` 没有独立工具集。`sast_triage` 使用单独的权限列表，不能直接套用 `auditor_deep` 一列。
 
 ---
 
@@ -162,7 +165,7 @@ interface RegisterPreconditionInput {
 | `proxy_view_request` | `{ exchangeId: string }` | 返回脱敏后的单条请求/响应详情 |
 | `proxy_replay` | `{ exchangeId: string; overrides?: RequestOverrides }` | 重放请求并返回新 `exchange_id` 与响应对比 |
 | `run_race_burst` | `{ templateExchangeId: string; concurrency: number; mode?: 'h1_last_byte' \| 'h2_single_packet'; overridesPerReq?: RequestOverrides[] }` | 触发微秒级并发屏障请求，返回各状态码分布、全部 `exchange_ids` 与耗时抖动 |
-| `submit_verification_result` | 见 [sandbox-protocol.md §5.2](./sandbox-protocol.md#52-poc_verifier--control-planverificationresult) | 校验 `exchange_ids` 真实存在后，驱动 Finding 状态流转与脱敏回流 |
+| `submit_verification_result` | 见 [sandbox-protocol.md §5.2](./sandbox-protocol.md#verification-result) | 校验 `exchange_ids` 真实存在后，驱动 Finding 状态流转与脱敏回流 |
 
 ### 3.6 Worktree 加固与独立盲审工具
 
@@ -178,8 +181,8 @@ interface RegisterPreconditionInput {
 
 每次调用 `submit_finding` 或 `update_finding` 时，MCP Server 在入库前同步依次执行三道门禁：
 
-### 4.1 Fact Guard（零幻觉代码校验）
-由 `crates/shrike-guard`（`napi-rs`）执行：
+### 4.1 Fact Guard（源码引用校验）
+由 `crates/shrike-guard`（[独立 Rust 程序](../crates/shrike-guard/)）执行：
 1. **路径安全与存在性**：拒绝绝对路径与 `..`，校验文件在当前被审 checkout 真实存在。
 2. **行号边界校验**：校验 `1 <= startLine <= endLine <= fileLineCount`。
 3. **片段与符号指纹比对**：规范化空白后比对 `snippet` 是否真实落在 `[startLine, endLine]`（允许 ±3 行容差并返回精确行号提示）；校验 `symbol` 存在于对应区间上下文中。
@@ -235,7 +238,7 @@ Shrike 将你的两套原始 Prompt 拆分为「**稳定系统提示词（可缓
 
 Shrike 自动将 Stage 0 的 `call_chains.json` 与 Stage 1 的 `audit_brief.md` 装配成等价于 Prompt 2 的结构化任务输入：
 
-```markdown
+````markdown
 ## 1. 业务背景与安全假设（来自 audit_brief.md）
 - **模块功能**：{{brief.moduleOverview}}
 - **角色与权限**：{{brief.rolesAndPermissions}}
@@ -252,7 +255,7 @@ Shrike 自动将 Stage 0 的 `call_chains.json` 与 Stage 1 的 `audit_brief.md`
 ```{{file.lang}}
 {{file.numberedSnippet}}
 ```
-```
+````
 
 ### 5.3 Stage 4b → `patch_reviewer` 独立盲审 Prompt 摘要
 

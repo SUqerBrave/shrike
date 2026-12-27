@@ -1,5 +1,7 @@
 # Shrike 使用指南
 
+适用版本为 [9368078](https://github.com/SUqerBrave/shrike/tree/9368078)。第 8 节单列本地开发版的差异。参见[架构与命令表](architecture.md)、[终端快捷键](tui-and-webui.md)和[实施计划](plan.md)。
+
 Shrike 是一款 CLI 优先的防御性白盒代码审计与动态验证框架，结合：
 
 - **强闭源模型（BYOS 订阅复用或 Direct API）**：负责跨文件业务逻辑、鉴权越权（AuthN/AuthZ）与并发竞态深度白盒审计与安全补丁编写；
@@ -25,13 +27,15 @@ Shrike 是一款 CLI 优先的防御性白盒代码审计与动态验证框架�
 
 ```bash
 bun install
-cargo build --workspace --release --offline   # 若无本地依赖缓存，去掉 --offline
+cargo build --workspace --release --locked   # 本地已有完整依赖缓存时可追加 --offline
 
 # 可选：安装全局 shrike 命令到 ~/.local/bin（便于在任意业务仓库直接执行 shrike）
 bun run install:local
 ```
 
-完成后可通过体检命令确认环境状态：
+以下 `bun run shrike` 命令在仓库根目录执行。安装本地启动器并将安装目录加入 PATH 后，可在其他项目中直接使用 `shrike`。启动器引用本仓库，移动仓库后需要重新安装。
+
+`doctor` 检查本地可执行文件和配置路径。它不能确认镜像可用或模型服务在线。
 
 ```bash
 bun run shrike doctor
@@ -39,12 +43,14 @@ bun run shrike doctor
 
 ---
 
-## 2. 3 分钟快速上手（全屏 TUI / 交互式配置）
+## 2. 快速上手（全屏 TUI / 交互式配置）
+
+`init` 写入当前目录下的 `.shrike/config.yml`。普通 CLI 命令按以下顺序读取首个可用配置：显式 `--config`、项目 `.shrike/config.yml`、用户 `~/.shrike/config.yml`、当前目录 `config.example.yml`。显式指定的文件不存在时直接报错。
 
 可以直接启动 **Strix + OMP 风格全屏 TUI**（详见 [tui-and-webui.md](./tui-and-webui.md)），在单个界面内完成审计监控、7 角色模型切换、前置条件确认、评测与环境体检：
 
 ```bash
-shrike              # 交互式终端直接启动全屏 TUI（默认 5 个视图 + / 斜杠命令）
+shrike              # 交互式终端直接启动全屏 TUI（输入 / 查看命令）
 shrike tui --tab models
 ```
 
@@ -107,7 +113,7 @@ bun run shrike router test --live
 | 1 | `brief_architect` | `defensive_frontier` | `claude_code/claude-sonnet-4.5` | `medium` | 生成与维护 `AuditBrief`（业务背景、角色权限、信任边界） |
 | 2 | `sast_triage` | `fast_utility` | `local_utility/deepseek-flash-1214` | `low` | 对常规路由与外部 SAST/SCA 告警初筛分诊；遇疑难自动调用 `escalate_to_deep` |
 | 3 | `auditor_deep` | `defensive_frontier` | `claude_code/claude-opus-4.5` | `high` | 核心跨文件业务逻辑、AuthN/AuthZ 与并发竞态深度白盒审计 |
-| 4 | `poc_verifier` | `sandbox_verifier` | `local_deepseek/deepseek-flash-1214` | `medium` | 在隔离沙箱内做动态复现与竞态实锤（**推荐自部署或无审查模型**以保证质量） |
+| 4 | `poc_verifier` | `sandbox_verifier` | `local_deepseek/deepseek-flash-1214` | `medium` | 在隔离沙箱内做动态复现与竞态实锤 |
 | 5 | `patch_author` | `defensive_frontier` | `codex_local/gpt-5.4` | `high` | 在隔离 Git Worktree 中生成最小化安全修复 Patch |
 | 6 | `patch_reviewer` | `defensive_frontier` | `anthropic_api/claude-sonnet-4.5` | `high` | 异构独立盲审候选 Patch 与 Diff SHA-256 校验 |
 | 7 | `smol` | `fast_utility` | `local_utility/deepseek-flash-1214` | `low` | 轻量摘要、归类与辅助任务 |
@@ -193,6 +199,9 @@ bun run shrike router test --live --role poc_verifier
 
 ## 5. 完整审计工作流
 
+> [!IMPORTANT]
+> 仅处理已经授权的项目和测试环境。基线 CLI 省略 `--verify` 时采用 `static-only`，省略 `--fail-on` 时采用 `high`。基线的退出码 0 不能单独证明所有任务成功。合并前还应核对运行目录中的 `state/agents.json` 与报告。
+
 ```bash
 # 1. 生成可人工审阅的业务背景与调用链简报（Prompt 2 §1）
 bun run shrike brief ./my-repo --offline --out .shrike/audit-brief.md
@@ -211,7 +220,7 @@ bun run shrike audit -t ./my-repo --force-deep --mode deep --verify static-only
 # 3. 人工确认外部前置条件并增量重判（例如确认外层网关是否已统一鉴权）
 bun run shrike confirm <run-id> --set prec-0001=unprotected:"网关未覆盖该内部路由"
 
-# 4. 断点续跑（遇到配额耗尽、网络抖动或中断后继续）
+# 4. 处理已有运行。基线版本不会重新执行未完成的审计任务。
 bun run shrike resume <run-id>
 
 # 5. 查看、预览并应用通过异构盲审的安全补丁
@@ -258,3 +267,31 @@ bun run shrike bench compare \
 - **提示 `shrike-indexer` 或 `shrike-guard` 二进制未找到**：请先在仓库根目录执行 `cargo build --workspace --offline`（或 `--release`）。
 - **无 Docker 环境如何先用起来？**：使用 `--verify static-only` 跑完整的静态扫描、AST 切片、多角色白盒审计、事实核验和报告输出；需要动态复现与并发竞态实锤时再构建沙箱镜像（`./scripts/build-sandbox.sh`）。
 - **想看实际省了多少闭源 Token？**：每次审计结束的 `report.json` 中会记录 `costLedger`；用 `shrike bench compare` 则会自动汇总 Frontier 与 Local 的 Token 占比及美元节省百分比。
+
+## 8. 开发版预览：运行统计、取消和报告保护
+
+> [!NOTE]
+> 本节命令和行为仅在[本地开发版本](plan.md)中验证。基线 CLI 不提供 `stats`、TUI `/cancel` 或 `resume --max-budget`。
+
+在项目目录执行 `bun run shrike stats` 可读取最近的运行。指定运行目录时无需加载模型配置。
+
+```bash
+bun run shrike stats <run-id> --runs-dir .shrike/runs --json
+```
+
+- `workers` 统计除 root 外的任务，`completionRate` 是完成数除以任务总数，无任务时为 `null`。
+- `stagesMs` 按阶段切换事件计算。同一阶段的进度消息不重置计时。中断的日志只统计到最后一条有效事件。
+- `peakSampledRssBytes` 在运行、阶段和任务状态变化时采样当前 Bun 进程的 RSS。旧记录没有采样时为 `null`。子进程内存另记在 `peakChildRssBytes`，采样可能漏掉短时峰值。
+- `estimatedUsd` 为日志中模型返回的估算费用之和，包含非按量计费模型报告的估值。预算累计同一运行已上报的按量费用。并发中已发出的请求可能产生额外费用。
+- `invalidLines` 和 `sequenceGaps` 提示日志损坏或事件序号不连续。统计不会输出提示词、工具参数或模型原文。
+- TUI 的 `/sessions` 只保留最近约一千条可显示的时间线记录，Token 汇总仍读取全部有效事件。
+
+在 TUI 输入 `/cancel` 请求取消审计。`/pause` 仍仅暂停会话视图。非交互式审计可使用 Ctrl+C。取消会通知模型会话，阻止排队中的任务启动，并保留已写入的记录。已启动的外部工具可能需要等到本次操作结束。若在静态准备阶段取消，可能只生成运行记录和事件日志。
+
+达到预算时运行记录为 `paused`。取消时记录为 `cancelled`，审计退出码为 130。能否继续处理取决于已保存的任务记录。
+
+### 续跑预算与报告保护
+
+`resume` 沿用原运行的非交互模式和严重度阈值。旧记录缺少模式标记时按非交互模式检查，缺少阈值时使用当前配置。达到阈值的完整运行返回 2。预算以美元累计，`--max-budget` 表示包含历史已记费用的总上限。例如已记 3 美元、上限为 5 美元时，剩余预算为 2 美元。
+
+历史 `report.json` 无法解析或结构校验失败时，程序会停止覆盖。保留原运行目录并检查备份，避免丢失费用账本和补丁摘要。重新生成报告时会移除 Provider URL 中的凭据、路径及参数，旧备份不会自动更新。

@@ -4,6 +4,8 @@
 
 ## 1. 设计动机
 
+配置字段见 [config.example.yml](../config.example.yml) 和 [Zod 配置定义](../packages/schema/src/config.ts)。模型名为示例，具体可用性取决于本机配置和账户。`shrike router test` 默认检查本地路由，显式添加 `--live` 才会向服务发起探测。
+
 Strix 的多模型策略强制所有子 Agent 与主模型位于同一 Provider 下，难以兼顾以下两个核心诉求：
 
 1. **成本与能力分层**：跨文件业务逻辑推理、状态机建模与最小安全 Patch 需要前沿闭源强模型（或复用工程师已有的 BYOS 订阅 CLI）；语义去重、日志摘要等辅助任务只需低成本快模型。
@@ -53,9 +55,9 @@ Shrike 借鉴 **OMP (`oh-my-pi`)** 的 `modelRoles` 抽象，将「**逻辑角�
 
 Shrike 的 `ModelRouter` 强制执行以下三条不可绕过的隔离规则：
 
-1. **禁止未配置角色静默漂移**：启动校验（及 `shrike router test`）会检查本轮流水线所需的全部 Role；任何缺失或 `provider/model` 拼写错误直接 fail-fast 报错退出（exit code `1`），不做隐式云端回退。
+1. **配置校验**。加载时校验角色、Provider 引用和策略域。通过配置校验不代表上游账户可调用该模型。
 2. **禁止跨 Zone Fallback**：`retry.fallbackChains` 中列出的每一个备选模型必须归属于与主模型**相同的 `policyZone`**。若配置中出现跨 Zone 回退条目，配置加载器在启动期直接拒绝。
-3. **验证域全挂时的显式降级**：当 `sandbox_verifier` 域的所有模型均不可达时，**绝不**切换到 `defensive_frontier` 执行动态验证；Router 返回结构化错误 `VerifierUnavailable`，Orchestrator 将候选缺陷标记为 `StaticOnlyConfirmed`，并在 `coverage.json` 的 `completeness.caveats` 与 `gaps` 中明确记录动态验证缺失。
+3. **验证域不可用**。同域候选耗尽时，路由层会抛出 `VerifierUnavailableError`。上层负责记录未验证状态，不应把服务不可用解释为验证成功。
 
 ```mermaid
 flowchart LR
@@ -67,82 +69,21 @@ flowchart LR
     Probe -->|"否"| Next{"同 Zone 内是否还有备选?"}
     Next -->|"是"| Probe
     Next -->|"否 (poc_verifier)"| Graceful["返回 VerifierUnavailable -> 降级为 static_only"]
-    Next -->|"否 (其他 Role)"| Fail["暂停运行并持久化状态 (支持 shrike resume)"]
+    Next -->|"否 (其他 Role)"| Fail["返回调用错误，由上层记录状态"]
 ```
 
 ---
 
 ## 4. 统一 `AgentRuntime` 抽象接口
 
-为了同时支持本地 BYOS 订阅 CLI、Direct API 与自托管 vLLM/SGLang 端点，`packages/router` 定义统一的 TypeScript 接口：
+[运行时类型](../packages/router/src/types.ts)定义 `SessionSpec`、`AgentSession`、`AgentRuntime` 和 `CostLedgerEntry`。[ModelRouter](../packages/router/src/router.ts) 解析角色并创建会话，调用方通过会话接收事件、取消请求和释放资源。
 
-```ts
-export type ModelRole =
-  | 'brief_architect'
-  | 'sast_triage'
-  | 'auditor_deep'
-  | 'poc_verifier'
-  | 'patch_author'
-  | 'patch_reviewer'
-  | 'smol';
-
-export type PolicyZone =
-  | 'defensive_frontier'
-  | 'sandbox_verifier'
-  | 'fast_utility';
-
-export type RuntimeKind =
-  | 'harness_acp'       // 如 Claude Code / Gemini CLI（ACP 协议）
-  | 'harness_jsonrpc'   // 如 Codex app-server（JSON-RPC over stdio）
-  | 'direct_api'        // Anthropic / OpenAI / Gemini 原生 API
-  | 'openai_compat';    // 自托管 vLLM / SGLang / LiteLLM OpenAI 兼容端点
-
-export interface SessionSpec {
-  readonly runId: string;
-  readonly agentId: string;
-  readonly role: ModelRole;
-  readonly policyZone: PolicyZone;
-  readonly effort: 'low' | 'medium' | 'high' | 'xhigh';
-  readonly systemPrompt: string;
-  readonly cachePointMarker?: string;
-  readonly mcpServerUrlOrStdio: McpEndpointSpec;
-  readonly allowedTools: readonly string[];
-  readonly workspacePath: string;
-  readonly workspaceMode: 'readonly' | 'worktree_writable';
-  readonly maxOutputTokens?: number;
-  readonly signal?: AbortSignal;
-}
-
-export interface AgentTurnEvent {
-  readonly type:
-    | 'text_delta'
-    | 'reasoning_delta'
-    | 'tool_call'
-    | 'tool_result'
-    | 'usage'
-    | 'warning'
-    | 'done'
-    | 'error';
-  readonly payload: unknown;
-  readonly timestampMs: number;
-}
-
-export interface AgentSession {
-  readonly sessionId: string;
-  readonly providerId: string;
-  readonly modelId: string;
-  readonly policyZone: PolicyZone;
-  send(input: AgentInputMessage): AsyncIterable<AgentTurnEvent>;
-  cancel(mode?: 'after_turn' | 'immediate'): Promise<void>;
-  close(): Promise<void>;
-}
-
-export interface AgentRuntime {
-  readonly kind: RuntimeKind;
-  healthCheck(providerId: string): Promise<{ ok: boolean; latencyMs: number; detail?: string }>;
-  spawnSession(spec: SessionSpec): Promise<AgentSession>;
-}
-```
+| 接口 | 作用 |
+| --- | --- |
+| `AgentRuntime.healthCheck` | 探测指定 Provider 的可用性 |
+| `AgentRuntime.spawnSession` | 按会话描述创建运行实例 |
+| `AgentSession.send` | 返回异步事件流，包含文本、用量和错误等事件 |
+| `AgentSession.cancel`、`close` | 请求停止或结束会话 |
 
 ### 4.1 BYOS Harness 模式的只读安全约束
 
@@ -180,13 +121,15 @@ export interface AgentRuntime {
 3. **动态尾部（每次运行/单元变化）**：`AuditBrief` 摘要、当前 `AuditUnit` 调用链、MCP 连接状态。
 
 ### 6.2 跨 Provider 多维成本与配额账本
-由于混跑三种计费模型，Router 按 Provider 类型分别记录，统一汇总至 `run.json`：
+费用由 Provider 的 `billing` 字段决定。账本按角色、Provider 和模型汇总调用次数、输入输出 Token、缓存读写、耗时和估算费用。基线首次审计选择 JSON 格式时可查看 `report.json` 的 `costLedger`。
 
-| Provider 类型 | 计费度量字段 | 触发 `--max-budget` 行为 |
-| :--- | :--- | :--- |
-| `harness_acp` / `harness_jsonrpc`（BYOS） | 调用轮次、总耗时、缓存命中估算（标记 `billing: "subscription"`） | 不计入 USD 上限，受 `--max-turns` 约束 |
-| `direct_api`（BYOK） | 精确输入/输出/缓存读写 Token 与模型单价折算 USD | 达 80%/95% 发出收尾预警；达 100% 时按策略优雅停止或暂停（保留会话待 `shrike resume --max-budget` 提高上限） |
-| `openai_compat`（自托管） | Prompt/Completion Token、吞吐（tok/s）、平均 TTFT 与重试次数（标记 `billing: "self_hosted"`） | 不计入 USD 上限，受 GPU 超时与 `--max-turns` 约束 |
+| 计费方式 | 预算行为 |
+| --- | --- |
+| `subscription` | 记录用量，不计入按量美元上限 |
+| `metered_usd` | 使用上游返回或运行时估算的费用，不等同于供应商账单 |
+| `self_hosted` | 不计入按量美元上限 |
+
+轮次受 `budget.maxTurnsPerAgent` 和 `budget.maxTurnsByRole` 控制。基线的 Provider 请求重试与 CLI 续跑相互独立。跨调用累计费用及新版门禁见[开发版说明](plan.md)。
 
 ### 6.3 Provider 在途限流、瞬态重试与恢复策略
 同一配置目录下的 CLI 与 TUI 进程通过本机 daemon 共享额度。未配置 `rateLimits` 或设置 `mode: off` 时保留原有行为。`maxInFlightRequests` 限制单个 Provider 的在途请求数，`budget.maxConcurrentAgents` 限制单次审计的并行 Agent 数。

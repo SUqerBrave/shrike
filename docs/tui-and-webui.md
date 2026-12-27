@@ -1,17 +1,17 @@
 # Shrike TUI（OMP 风格交互设计）与 WebUI 演进路线
 
-Shrike 采用 **事件驱动控制面（Event-Driven Control Plane）**，将审计执行内核与界面层彻底解耦：**今天的全屏 TUI** 与 **后续的 WebUI（`shrike serve`）** 共享同一套 `ShrikeEventBus` 实时事件流与 `state/events.jsonl` 持久化日志。
+[基线版本](https://github.com/SUqerBrave/shrike/tree/9368078)提供 CLI 和全屏 TUI。界面通过 [ShrikeEventBus](../packages/core/src/events.ts) 接收运行事件，并读取本地运行记录。WebUI、`shrike serve` 和远程订阅接口仍在规划中。
 
 ---
 
 ## 1. 交互设计原则（对齐 `oh-my-pi`）
 
-新版 `@shrike/tui` 去除了生硬的多窗格 Tab 仪表盘，全面采用 **OMP 风格会话式工作台**：
+`@shrike/tui` 的主要交互如下。
 
 1. **Always-Focused Composer（始终聚焦底部输入框 `❯`）**：
    - 启动即输入，无须先按 `/` 切模式，也不会被单字母快捷键误吞输入。
    - 输入 `/` 自动在输入框上方弹出 **实时模糊筛选的命令补全浮层**（`↑/↓` 选择、`Tab` 补全、`Enter` 执行）。
-   - `Ctrl+C` 遵循 OMP 习惯：**有草稿先清空输入框 / 有浮层先关浮层，空输入框再退出**；`Ctrl+D` 直接退出。
+   - 基线中，`Ctrl+C` 优先关闭浮层，其次清空草稿，输入框为空时退出。`Ctrl+D` 直接退出。
 2. **Welcome Card + 可滚动 Transcript**：
    - 顶部紧凑圆角欢迎卡（显示 `cwd`、`deep` / `triage` / `sandbox` 当前模型与快捷键提示）。
    - 中间为自然流动的可滚动消息流（`PageUp` / `PageDown` 翻页），实时展示审计阶段、路由分级、工具调用、缺陷卡片、体检报告与系统通知。
@@ -43,6 +43,10 @@ shrike tui -t ./my-repo             # 指定目标工作目录
 | `/audit [path] [--deep]` | — | 启动白盒审计（`--deep` 跳过分诊层直入 `auditor_deep`） |
 | `/login [provider]` | `l`（Providers 内） | 打开 Provider 登录向导（区域/协议选择、掩码输入、`/models` 验活，存 `~/.shrike/auth.db`） |
 | `/logout [provider]` | `x`（Providers 内） | 注销已保存的 Provider 凭据 |
+| `/pause` | `Ctrl+Z` | 保存并暂停当前会话视图，后台任务继续 |
+| `/resume [ID]` | — | 返回实时视图或打开历史会话 |
+| `/sessions [搜索词]` | — | 按名称或 ID 搜索会话和运行日志 |
+| `/brief [path]` | — | 显示生成简报的命令提示 |
 | `/models` | `Ctrl+P` | 打开 Model Hub（Roles / Providers / Presets / Requests） |
 | `/requests` | — | 查看请求统计并调整 Provider 限流、重试与恢复策略；`s` 保存 |
 | `/discover [provider]` | `r`（Model Hub 内） | 实时调用各 Provider `/models`（或 Anthropic `/v1/models`）拉取真实可用模型并缓存至 `~/.shrike/model-cache.json` |
@@ -55,7 +59,13 @@ shrike tui -t ./my-repo             # 指定目标工作目录
 | `/save` | `s`（Model Hub 内） | 校验 PolicyZone 并原子保存配置 |
 | `/clear` | `Ctrl+L` | 清空消息流（保留 Welcome 卡片） |
 | `/help` | — | 查看全部命令 |
-| `/quit` | `Ctrl+D` / 双击 `Ctrl+C` | 退出并恢复终端 |
+| `/quit` | `Ctrl+D` | 退出并恢复终端 |
+
+### 会话视图与运行状态
+
+`/pause` 和 `/resume` 操作的是视图与草稿。独立 CLI 命令 `shrike resume` 处理磁盘中的运行记录。打开历史会话不会重新执行历史工具调用。会话文件由 [sessions.ts](../packages/tui/src/sessions.ts) 管理，按项目保存在 `~/.shrike/sessions/` 下。
+
+[开发版变更](plan.md)增加了 `/cancel`。基线用户请以界面中的 `/help` 为准。
 
 ---
 
@@ -63,12 +73,12 @@ shrike tui -t ./my-repo             # 指定目标工作目录
 
 ```mermaid
 flowchart LR
-    Core["@shrike/core\n(audit-orchestrator / coordinator / agent-loop)"] --> Bus["ShrikeEventBus\n(单调 seq + Ring Buffer)"]
-    Bus --> Persist["RunStore\nstate/events.jsonl (NDJSON)"]
-    Bus --> TUI["@shrike/tui\n(进程内订阅 · 零网络开销)"]
-    Bus --> Server["未来: @shrike/server\n(shrike serve · HTTP + WS/SSE)"]
+    Core["@shrike/core<br/>(audit-orchestrator / coordinator / agent-loop)"] --> Bus["ShrikeEventBus<br/>(单调 seq + Ring Buffer)"]
+    Bus --> Persist["RunStore<br/>state/events.jsonl (NDJSON)"]
+    Bus --> TUI["@shrike/tui<br/>(进程内订阅 · 零网络开销)"]
+    Bus --> Server["未来: @shrike/server<br/>(shrike serve · HTTP + WS/SSE)"]
     Persist --> Server
-    Server --> WebUI["未来: apps/web\n(React + Vite + Tailwind)"]
+    Server --> WebUI["未来: apps/web<br/>(React + Vite + Tailwind)"]
 ```
 
 | 阶段 | 模块 | 核心内容 |

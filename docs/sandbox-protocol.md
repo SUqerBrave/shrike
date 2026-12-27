@@ -2,20 +2,23 @@
 
 > 返回总览：[architecture.md](./architecture.md) · 模型路由：[model-router.md](./model-router.md) · 工具契约：[mcp-tools-contract.md](./mcp-tools-contract.md)
 
+> [!IMPORTANT]
+> 本文记录沙箱的设计取舍。第 1–5 节包含目标能力和协议草案，不构成当前版本的安全保证。容器参数以 [Docker 适配器](../packages/sandbox/src/docker.ts) 为准，数据字段以[共享类型](../packages/schema/src/audit.ts)为准。使用前请阅读[授权边界](#7-授权安全边界)。
+
 ## 1. Strix vs Shannon 沙箱架构对比与取舍
 
 Shrike 的动态验证引擎同时参考了 **Strix**（本地源码实读）与 **Shannon (`KeygraphHQ/shannon`)** 的沙箱设计，取长补短：
 
 | 维度 | Strix | Shannon | Shrike 取舍与升级 |
 | :--- | :--- | :--- | :--- |
-| **容器拓扑** | 单次扫描 1 个长生命周期 Kali 容器（`tail -f /dev/null` + `init=True`），宿主经 `docker exec` / PTY 调度 | Docker Compose 拉起 Temporal Server + Ephemeral Worker 容器 | **采用 Strix 极简单容器模式**，绝不引入 Temporal 重底座；使用宿主 SQLite 状态机实现同等断点续跑 |
+| **容器拓扑** | 单次扫描 1 个长生命周期 Kali 容器（`tail -f /dev/null` + `init=True`），宿主经 `docker exec` / PTY 调度 | Docker Compose 拉起 Temporal Server + Ephemeral Worker 容器 | **采用 Strix 极简单容器模式**，绝不引入 Temporal 重底座；宿主 SQLite 保存运行状态，恢复范围见[实施计划](plan.md) |
 | **源码挂载** | 目标目录**可写** bind mount，单独将 `.git`/`.agents`/`.codex` 叠加只读挂载 | 目标仓库严格**只读挂载**，PoC 与日志写入独立目录 | **采用 Shannon 严格只读挂载**：动态验证阶段源码只读，中间脚本与证据写入 `/workspace/work`；仅 Patch 阶段在宿主机使用独立 Git Worktree |
 | **冷启动优化** | `DeferredSandboxSession`：容器后台异步拉起，首次 `exec` 才阻塞等待 | 每次启动完整 Compose 栈 | **必采纳 `DeferredSandboxSession`**：Stage 0~2 静态分析期间后台静默预热容器；若 `--verify static-only` 则完全不启动容器 |
 | **HTTP 流量取证** | 容器内启动 **Caido CLI**（`48080`），注入自签 CA 与全局 `http_proxy`，报告核验 `http_exchange_id` | 无统一 MITM 代理，依赖 Playwright + `curl` 文本证据 | **保留透明代理 + CA 注入 + `exchange_id` 证据链**，改用 **Rust `shrike-proxy`** 替代 Caido（冷启动 <50ms、内存 <20MB，内置微秒级并发竞态引擎） |
 | **活靶依赖** | 同时支持源码、活靶 URL、OpenAPI 与 `host.docker.internal` | 强依赖活靶 URL（*No Exploit, No Report*），擅长 Playwright SPA 登录态 | **扩展为三模验证**：`live_target` + `container_boot` + **`harness_test`**（无活靶内部模块也能自动生成隔离集成/并发测试实锤） |
 | **基础镜像** | `kalilinux/kali-rolling`（全能渗透工具箱，镜像重达数 GB） | `cgr.dev/chainguard/wolfi-base`（极小攻击面、高供应链安全性） | **精简多阶段双层镜像**：默认 `debian:bookworm-slim`（可选 `chainguard/wolfi-base`），剔除 Kali 黑盒全家桶 |
 | **浏览器方案** | `agent-browser` + apt `chromium` + NSSDB 注入自签 CA | Playwright 复用系统 `apk` `chromium`（`PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`） | **双层解耦**：`sandbox-base` 不带浏览器，`sandbox-browser` 扩展层按需安装系统 `chromium` + 环境变量指定路径 |
-| **版本/供应链契约** | 按 `uname -m` 下载并用 `sha256sum` 校验二进制；离线打包 `opengrep-rules` | `pnpm --ignore-scripts`、`--prod` 裁剪与 `LABEL shannon.worker-protocol` 握手校验 | **两者兼取**：二进制全量 `sha256sum -c` + 离线规则集 + `LABEL shrike.sandbox-protocol="v1"` 启动握手校验 |
+| **版本/供应链契约** | 按 `uname -m` 下载并用 `sha256sum` 校验二进制；离线打包 `opengrep-rules` | `pnpm --ignore-scripts`、`--prod` 裁剪与 `LABEL shannon.worker-protocol` 握手校验 | 镜像声明协议标签，宿主检查标签兼容性。标签不证明镜像来源或完整性 |
 | **容器工程防坑** | `init=True`、`timeout -k 5`、日志轮转 `50m×3`、cgroup 限流、Linux `setpriv` 对齐 UID | 限制仅针对本地/Staging，禁止扫描生产 | **全盘继承 6 项容器防坑规范** + 显式目标授权护栏 |
 
 ---
@@ -61,7 +64,7 @@ sequenceDiagram
 
 ## 3. Rust `shrike-proxy` 详细设计
 
-`shrike-proxy` 是编译为 Linux `musl` 静态单文件的容器内 Sidecar 二进制，同时承担**流量取证代理**与**微秒级并发竞态引擎**两大核心职责，替代沉重的 Caido CLI。
+容器构建时通过 Cargo 编译 `shrike-proxy`。本节列出协议设计目标，当前构建未指定 musl 目标，也没有为下列性能指标提供通用保证。
 
 ### 3.1 透明 MITM 录制代理
 - **监听与证书注入**：默认监听 `127.0.0.1:48080`（代理端口）与 `127.0.0.1:48081`（本地控制/查询 API，仅宿主与沙箱内工具可访问，需 Bearer Token）。`docker-entrypoint.sh` 启动时生成或加载临时 CA 证书，并写入：
@@ -96,7 +99,7 @@ Shrike 支持按目标环境自动选择验证模式（`--verify auto`），确�
 
 | 模式 | 触发条件 | 执行方式 | 典型验证手段 |
 | :--- | :--- | :--- | :--- |
-| **`live_target`** | 传参包含授权测试 URL（`-t https://staging.internal`） | 沙箱通过 `shrike-proxy` 直连活靶，结合 `--openapi` 与测试凭据（User A / User B / Admin） | 多角色对比测 IDOR/越权、状态机跳步重放、`run_race_burst` 并发核销、可选 `agent-browser` SPA 流验证 |
+| **`live_target`** | 传参包含授权测试 URL（`-t https://staging.internal`） | 沙箱通过 `shrike-proxy` 直连活靶，需要事先确认授权范围与测试身份 | 多角色对比测 IDOR/越权、状态机跳步重放、`run_race_burst` 并发核销、可选 `agent-browser` SPA 流验证 |
 | **`container_boot`** | 无外部活靶，但仓库内包含可识别的 `Dockerfile` / `docker-compose.yml` 或启动脚本 | 沙箱内隔离拉起目标服务及临时依赖（SQLite / Postgres / Redis），种子化多角色测试账号 | 端到端 HTTP 验证 + 数据库事务前后状态 Diff |
 | **`harness_test`** | 无外部活靶且无 `Dockerfile`/`docker-compose.yml` 的仓库 | 保持 `/workspace/repo:ro` 只读，先复制一份到 `/workspace/work/app`：**若为 Node/Bun/TS/Python/PHP 服务，直接在沙箱内以 `setsid` 后台自启动（Strix 模式）并通过 `--proxy http://127.0.0.1:48080 --noproxy ""` 与 `run_race_burst` 实锤**；若为纯类库则写隔离集成/并发测试脚本 | 端到端 HTTP 验证 + 并发竞态实锤 + 不变量断言 |
 
@@ -145,6 +148,8 @@ Shrike 支持按目标环境自动选择验证模式（`--verify auto`），确�
 }
 ```
 
+<a id="verification-result"></a>
+
 ### 5.2 `poc_verifier` → Control Plane：`VerificationResult`
 
 ```json
@@ -180,55 +185,29 @@ Shrike 支持按目标环境自动选择验证模式（`--verify auto`），确�
 
 ## 6. 容器多阶段构建架构与工具清单
 
-Shrike 结合 **Strix 的容器定位与运行保活机制** 和 **Shannon 的现代精简多阶段构建规范**，采用**三阶段双层镜像**设计（默认基础 API 审计镜像轻量秒启，浏览器扩展层按需拉取）。
+实际构建阶段由 [Dockerfile](../containers/Dockerfile) 定义。镜像构建目标与运行时配置分别管理。
 
 ### 6.1 三阶段双层镜像架构
 
 ```mermaid
 flowchart LR
-    S1["Stage 1: rust-builder (rust:1.85-bookworm / musl 静态编译)"]
-    S2["Stage 2: sandbox-base (debian:bookworm-slim, 可选 wolfi-base)"]
+    S1["Stage 1: rust-builder (rust:1.85-bookworm)"]
+    S2["Stage 2: sandbox-base (debian:bookworm-slim)"]
     S3["Stage 3: sandbox-browser (按需扩展层)"]
 
-    S1 -->|"仅 COPY shrike-proxy 静态二进制"| S2
+    S1 -->|"COPY shrike-proxy"| S2
     S2 -->|"FROM sandbox-base"| S3
 ```
 
-1. **Stage 1: `rust-builder`（编译期隔离）**
-   - 基础镜像：`rust:1.85-bookworm`（配置 `musl` target）。
-   - 仅静态编译 `crates/shrike-proxy` 为零依赖单文件二进制；Rust 工具链与 Cargo 缓存完全留在 builder 层，不进入运行时镜像。
+| 阶段 | 用途 |
+| --- | --- |
+| `rust-builder` | 使用 Cargo 的 release 配置编译代理程序，工具链保留在构建阶段 |
+| `sandbox-base` | 基于 Debian Bookworm Slim，包含运行依赖、代理程序、入口脚本及协议标签 |
+| `sandbox-browser` | 继承基础镜像，额外安装 Chromium、字体和 NSS 工具 |
 
-2. **Stage 2: `sandbox-base`（默认生产沙箱镜像）**
-   - **基础镜像**：`debian:bookworm-slim`（或追求极致攻击面收敛时切换为 `cgr.dev/chainguard/wolfi-base`）。
-   - **协议版本契约标签**：写入 `LABEL shrike.sandbox-protocol="v1"`，供宿主 `packages/sandbox` 在启动容器前执行兼容性握手。
-   - **非 root 运行用户**：创建 `shrike` 非特权用户，工作目录挂载为 `/workspace/repo`（只读）与 `/workspace/work`（可写）。
-   - **构建期预签自签 CA**：构建时通过 `openssl` 生成 EC 根证书（`ca.key` / `ca.crt` / `ca.p12`）并执行 `update-ca-certificates` 写入系统信任库，运行时仅由 `shrike-proxy` 加载，避免每次启动现签证书。
-   - **双架构 + SHA256 强校验二进制**：按 `uname -m`（`x86_64` / `aarch64`）下载并强制执行 `sha256sum -c` 校验以下工具：
-     - **Shrike 自研**：`shrike-proxy`（`musl` 静态二进制，替代 Caido CLI）
-     - **静态分析与基线工具**：`opengrep`（含离线打包至 `/opt/opengrep-rules` 的社区规则集，剔除测试文件与 proprietary 规则，并合入 Shrike 自研规则）、`ast-grep`（`sg` 做软链去重）、`gitleaks`、`trivy`、`ripgrep`、`jq`
-     - **可选轻量符号工具**：按需内置 `tree-sitter-cli` 与常用语言 parser（JS/TS/Python/Go/Java/Bash/JSON/YAML）
-   - **动态验证与测试脚本环境**：
-     - 独立 Python venv `/app/.venv`（预装 `httpx`、`requests`、`pyjwt`、`cryptography`）
-     - `nodejs` 22（用于运行 JS/TS 模块的 `harness_test` 隔离集成/并发测试）
-     - `curl` 等轻量诊断工具
-   - **刻意剔除与镜像瘦身**：
-     - **不安装** Kali 重型黑盒全家桶（`nmap`、`sqlmap`、`wapiti`、`subfinder`、`ffuf`）与 `caido-cli`
-     - 清理非英语 locale 及 `/usr/share/doc`、`/usr/share/man`
+### 6.2 入口脚本与资源生命周期
 
-3. **Stage 3: `sandbox-browser`（按需扩展层，`FROM sandbox-base`）**
-   - 仅当目标涉及前端 SPA、复杂 OAuth/2FA 登录流或 `agent-browser` 交互验证时构建/启用（对应配置 `sandbox.enableBrowser: true`）。
-   - 借鉴 Shannon 的浏览器避坑方式：直接通过系统包管理器安装 `chromium` 及最小渲染依赖（`nss`、`freetype`、`harfbuzz`、`libx11`、`mesa-gbm`、`fontconfig` 等），通过环境变量 `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`（及 `agent-browser` 配置）指向系统浏览器二进制，避免运行时另行下载浏览器。
-   - 使用 `certutil` 将构建期预签的自签 CA 注入 Chromium NSSDB（`/home/shrike/.pki/nssdb`）。
-
-### 6.2 `containers/docker-entrypoint.sh` 4 项启动保活规范
-
-1. **Linux UID/GID 动态对齐**：当宿主传入 `SHRIKE_HOST_UID` / `SHRIKE_HOST_GID`（且非 root）时，使用 `setpriv --reuid/--regid --init-groups` 切换运行用户并修正 `/workspace/work` 等可写目录属主，防止落盘验证产物变为 root 权限。
-2. **启动 `shrike-proxy` 并轮询就绪**：后台拉起 `shrike-proxy` 加载构建期预签 CA，轮询本地控制端口 `127.0.0.1:48081` 健康接口（目标 <50ms 就绪，设置合理超时上限）；若进程异常退出则打印启动日志并立即失败退出（或按配置进入降级分支）。
-3. **全链路环境与 Login Shell `PATH` 保活**：写入 `/etc/profile.d/proxy.sh`、`/etc/environment`、`~/.bashrc` 与 `~/.profile`（统一使用 POSIX `.` 语法而非 `source`），确保 `bash -lc` 登录 shell 不会重置 `PATH` 丢失 `/app/.venv/bin`，并完整注入：
-   - `http_proxy` / `https_proxy` / `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（指向 `http://127.0.0.1:48080`）
-   - `NO_PROXY=localhost,127.0.0.1`（防止 `shrike-proxy` 控制面与浏览器 CDP 通信回环）
-   - `REQUESTS_CA_BUNDLE`、`SSL_CERT_FILE`、`NODE_EXTRA_CA_CERTS`
-4. **保活与子进程回收**：入口脚本末尾执行 `exec "$@"`，配合宿主机 `command: ["tail", "-f", "/dev/null"]` 与 `init: true` 维持容器长驻并回收僵尸进程。
+[入口脚本](../containers/docker-entrypoint.sh)处理工作目录权限、代理就绪检查、环境变量和最终命令。镜像启动失败时应检查容器日志。工作目录、运行日志和报告可能含敏感数据，归档前需要人工检查。
 
 ### 6.3 宿主启动握手校验
 
@@ -244,6 +223,6 @@ flowchart LR
 > [!WARNING]
 > 仅限对**本人拥有或已获明确书面授权**的源码仓库、本地环境与测试/Staging 靶机执行动态验证。
 
-1. **显式目标白名单**：`shrike-proxy` 默认只允许向 `-t` 显式指定的目标域名/IP 及 `host.docker.internal` 发起测试请求，阻止验证脚本误触未授权第三方域名。
-2. **禁止直指生产特征警告**：CLI 检测到疑似生产域名或非隔离凭据时，在交互模式要求二次确认，并在 Headless 模式下必须显式传入 `--allow-live-target`。
-3. **证据脱敏**：落盘与终端输出的 HTTP Exchange 默认自动掩码 `Authorization`、`Cookie`、`Set-Cookie` 及常见 API Token 字段。
+- 在部署环境中独立落实授权目标范围、网络出口限制和凭据隔离。不得依赖未经验证的默认白名单或生产域名识别。
+- 基线 CLI 未提供 `--allow-live-target` 和 `--openapi`，不能把这两个参数视为授权或合规控制。
+- 报告、日志和原始记录应按敏感数据管理。发布前检查认证信息、个人数据和内部地址，不应假定所有输出已自动脱敏。
