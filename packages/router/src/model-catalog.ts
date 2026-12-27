@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import type { ProviderConfig, ShrikeConfig } from '@shrike/schema';
+import { getLoginProviderDef } from './auth-providers';
 import { resolveProviderAuth, type AuthStore } from './auth-store';
 import { MODEL_PRESETS } from './config-writer';
 
@@ -176,7 +177,7 @@ export async function discoverProviderModels(
       models: [],
       fetchedAt,
       latencyMs: Math.round(performance.now() - started),
-      detail: auth.detail,
+      detail: getLoginProviderDef(providerId) ? auth.detail : 'No credentials resolved for this custom provider',
     };
   }
 
@@ -207,7 +208,9 @@ export async function discoverProviderModels(
         models: [],
         fetchedAt,
         latencyMs,
-        detail: `HTTP ${res.status} from ${endpoint}`,
+        detail: res.status === 401
+          ? `HTTP 401 from ${endpoint}: credentials were rejected`
+          : `HTTP 403 from ${endpoint}: access to the model catalog was denied`,
       };
     }
     if (!res.ok) {
@@ -217,7 +220,9 @@ export async function discoverProviderModels(
         models: [],
         fetchedAt,
         latencyMs,
-        detail: `HTTP ${res.status} from ${endpoint}`,
+        detail: res.status === 429
+          ? `HTTP 429 from ${endpoint}: model catalog request was rate limited`
+          : `HTTP ${res.status} from ${endpoint}`,
       };
     }
 

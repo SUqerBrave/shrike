@@ -82,6 +82,19 @@ export const BUILTIN_LOGIN_PROVIDERS: readonly LoginProviderDef[] = [
     companionFastUtilityId: 'qwen_token_plan_fast',
   },
   {
+    id: 'dtmaas',
+    name: 'Ant Digital MaaS',
+    category: 'subscription_plan',
+    description: '蚂蚁数科 MaaS（OpenAI 兼容接口）',
+    defaultBaseUrl: 'https://maas-api.antdigital.com/v1',
+    defaultProtocol: 'openai',
+    defaultApiKeyEnv: 'DTMAAS_API_KEY',
+    defaultPolicyZone: 'defensive_frontier',
+    defaultRuntime: 'direct_api',
+    defaultBilling: 'subscription',
+    requireApiKey: true,
+  },
+  {
     id: 'claude_code',
     name: 'Claude Code Subscription (BYOS CLI)',
     category: 'subscription_cli',
@@ -524,7 +537,12 @@ export function registerLoggedInProviderInConfig(
     protocol: opts?.protocol,
     zone: def.defaultPolicyZone,
   });
-  next.providers[def.id] = primaryCfg;
+  const existing = next.providers[def.id];
+  if (existing && def.id === 'dtmaas') {
+    existing.baseUrl = primaryCfg.baseUrl;
+  } else {
+    next.providers[def.id] = primaryCfg;
+  }
 
   if (
     opts?.includeFastUtilityCompanion !== false &&

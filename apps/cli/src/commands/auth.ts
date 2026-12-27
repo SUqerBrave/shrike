@@ -386,7 +386,7 @@ export async function runLoginCommand(args: string[]): Promise<number> {
       }
     }
 
-    if (!apiKey) {
+    if (!apiKey && !keyStdin) {
       const promptText = def.requireApiKey
         ? `Enter API key for ${def.id} (masked): `
         : `Enter API key for ${def.id} (optional, Enter to skip): `;
@@ -425,6 +425,8 @@ export async function runLoginCommand(args: string[]): Promise<number> {
       console.log(`  OK: ${validation.detail}`);
     }
 
+    const cfg = noSave ? undefined : loadWorkingConfig(configPath);
+    const updated = cfg ? registerLoggedInProviderInConfig(cfg, def, { baseUrl, protocol }) : undefined;
     authStore.saveCredential({
       providerId: def.id,
       type: 'api_key',
@@ -437,14 +439,11 @@ export async function runLoginCommand(args: string[]): Promise<number> {
       `Stored credential for "${def.id}" (${maskSecret(apiKey)}, account="${accountLabel}") in ${authStore.dbPath} (0600).`,
     );
 
-    if (!noSave) {
-      const cfg = loadWorkingConfig(configPath);
-      const updated = registerLoggedInProviderInConfig(cfg, def, {
-        baseUrl,
-        protocol,
-      });
-      saveConfig(updated, configPath);
-      console.log(`Updated ${configPath} (provider metadata only — zero secrets written to YAML).`);
+    if (updated && cfg) {
+      if (!existsSync(configPath) || JSON.stringify(cfg.providers) !== JSON.stringify(updated.providers)) {
+        saveConfig(updated, configPath);
+        console.log(`Updated ${configPath} (provider metadata only — zero secrets written to YAML).`);
+      }
 
       const discovered = await discoverAllProviderModels(updated, {
         providerId: def.id,

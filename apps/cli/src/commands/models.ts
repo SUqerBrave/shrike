@@ -443,10 +443,16 @@ export async function runModelsCommand(args: string[]): Promise<number> {
     if (sub === 'discover') {
       const providerId = getFlagValue(args, '--provider');
       const { config } = loadWorkingConfig(configPath);
+      if (providerId && !Object.hasOwn(config.providers, providerId)) {
+        console.error(`Unknown provider "${providerId}" in ${configPath}`);
+        return 1;
+      }
       const results = await discoverAllProviderModels(config, { providerId });
+      const selected = providerId ? results[providerId] : undefined;
+      const exitCode = selected && selected.status !== 'ok' && selected.status !== 'static_only' ? 1 : 0;
       if (args.includes('--json')) {
         console.log(JSON.stringify(results, null, 2));
-        return 0;
+        return exitCode;
       }
       for (const [pid, res] of Object.entries(results)) {
         console.log(`[${res.status}] ${pid} (${res.latencyMs}ms) — ${res.detail ?? ''}`);
@@ -457,7 +463,7 @@ export async function runModelsCommand(args: string[]): Promise<number> {
           console.log(`    ... (${res.models.length - 40} more)`);
         }
       }
-      return 0;
+      return exitCode;
     }
 
     if (sub === 'preset') {
