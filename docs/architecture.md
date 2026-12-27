@@ -151,14 +151,14 @@ sequenceDiagram
     participant Core as Control Plane (TS)
     participant Rust as shrike-indexer / shrike-guard
     participant Frontier as 闭源强模型 (defensive_frontier)
-    participant Box as Docker Sandbox + shrike-proxy
+    participant Sandbox as Docker Sandbox + shrike-proxy
     participant Verifier as DeepSeek Flash 1214 (sandbox_verifier)
 
     CLI->>Core: shrike audit -t ./repo [-t https://staging] --verify auto
     par Stage 0: 确定性静态基线 + 后台预热沙箱
         Core->>Rust: 扫描入口/中间件/Sink/兄弟写路径 -> call_chains.json
         Core->>Core: 运行 opengrep / gitleaks / trivy -> static/signals.json
-        Core-->>Box: DeferredSandboxSession 后台拉起容器与 shrike-proxy
+        Core-->>Sandbox: DeferredSandboxSession 后台拉起容器与 shrike-proxy
     end
 
     Note over Core,Frontier: Stage 1: 安全假设建模 (Prompt 2 §1)
@@ -180,10 +180,10 @@ sequenceDiagram
 
     alt 存在待动态验证候选 && --verify != static-only
         Note over Core,Verifier: Stage 3.5: 隔离沙箱动态 PoC 验证
-        Core->>Box: await sandbox.resolve() (已完成预热)
+        Core->>Sandbox: await sandbox.resolve() (已完成预热)
         Core->>Verifier: 派发脱敏 VerificationTicket (无闭源历史上下文)
-        Verifier->>Box: sandbox_exec / proxy_replay / run_race_burst
-        Box-->>Verifier: 返回 exchange_id 与状态 Diff
+        Verifier->>Sandbox: sandbox_exec / proxy_replay / run_race_burst
+        Sandbox-->>Verifier: 返回 exchange_id 与状态 Diff
         Verifier->>Core: submit_verification_result (reproduced | blocked_by_control | env_blocked)
     end
 
