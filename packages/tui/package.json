@@ -12,6 +12,7 @@
     "@shrike/native": "workspace:*",
     "@shrike/router": "workspace:*",
     "@shrike/schema": "workspace:*",
-    "@shrike/store": "workspace:*"
+    "@shrike/store": "workspace:*",
+    "zod": "^3.24.2"
   }
 }

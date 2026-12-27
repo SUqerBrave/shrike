@@ -1,4 +1,5 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BenchmarkRunResultSchema, loadBenchmarkSuite, runBenchmarkSuite } from '@shrike/bench';
@@ -42,11 +43,21 @@ import {
 import { RunStore } from '@shrike/store';
 import type { KeypressEvent } from './ansi';
 import { matchSlashCommands } from './commands';
-import { getFilteredModelCandidates } from './renderer';
+import { listSessions, loadView, matchingSessions, runRoots, saveView, sessionDirectory, sessionTimeline } from './sessions';
+import {
+  computeSplitLayout,
+  findingDetailLines,
+  findingPageSize,
+  flattenAgentTree,
+  getFilteredModelCandidates,
+} from './renderer';
 import type {
   ModelHubTab,
   OverlayKind,
   TranscriptBlockKind,
+  TuiAgentItem,
+  TuiAgentLogEntry,
+  TuiAutoAuditOptions,
   TuiBenchRunSummary,
   TuiState,
   TuiTab,
@@ -57,7 +68,7 @@ const REPO_ROOT = resolve(__dirname, '../../..');
 const TEMPLATE_PATH = resolve(REPO_ROOT, 'config.example.yml');
 
 const EFFORTS: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh'];
-const MODEL_HUB_TABS: readonly ModelHubTab[] = ['roles', 'providers', 'presets'];
+const MODEL_HUB_TABS: readonly ModelHubTab[] = ['roles', 'providers', 'presets', 'requests'];
 
 function shortTime(): string {
   return new Date().toTimeString().slice(0, 8);
@@ -81,20 +92,39 @@ function loadInitialConfig(explicitPath?: string): {
   configPath: string;
   dirty: boolean;
 } {
-  const targetPath = explicitPath
-    ? resolve(process.cwd(), explicitPath)
-    : resolve(process.cwd(), '.shrike/config.yml');
-
-  if (existsSync(targetPath)) {
+  if (explicitPath) {
+    const abs = resolve(process.cwd(), explicitPath);
+    if (existsSync(abs)) {
+      return {
+        config: loadConfigFromYamlString(readFileSync(abs, 'utf8')),
+        configPath: abs,
+        dirty: false,
+      };
+    }
     return {
-      config: loadConfigFromYamlString(readFileSync(targetPath, 'utf8')),
-      configPath: targetPath,
-      dirty: false,
+      config: loadConfigFromYamlString(readFileSync(TEMPLATE_PATH, 'utf8')),
+      configPath: abs,
+      dirty: true,
     };
   }
+
+  const candidates = [
+    resolve(process.cwd(), '.shrike/config.yml'),
+    resolve(homedir(), '.shrike/config.yml'),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return {
+        config: loadConfigFromYamlString(readFileSync(candidate, 'utf8')),
+        configPath: candidate,
+        dirty: false,
+      };
+    }
+  }
+
   return {
     config: loadConfigFromYamlString(readFileSync(TEMPLATE_PATH, 'utf8')),
-    configPath: targetPath,
+    configPath: candidates[0]!,
     dirty: true,
   };
 }
@@ -143,6 +173,7 @@ export interface TuiControllerOptions {
   readonly initialTab?: TuiTab;
   readonly targetPath?: string;
   readonly onChange?: () => void;
+  readonly sessionDir?: string;
   readonly fetchImpl?: typeof fetch;
   readonly cachePath?: string;
   readonly authStore?: AuthStore;
@@ -193,11 +224,18 @@ export class TuiController {
       statusNotice: '',
 
       overlay: tabToOverlay(opts.initialTab),
+      sessions: [],
+      sessionDir: opts.sessionDir ?? sessionDirectory(loaded.configPath),
+      sessionSearch: '',
+      sessionIndex: 0,
+      sessionOffset: 0,
 
       configPath: loaded.configPath,
       config: loaded.config,
       configDirty: loaded.dirty,
       modelHubTab: 'roles',
+      requestStats: new Map(),
+      requestOffset: 0,
       selectedRoleIdx: 0,
       modelPickerOpen: false,
       modelSearchQuery: '',
@@ -222,11 +260,21 @@ export class TuiController {
       auditRunning: false,
       currentStage: 'idle',
       targetPath: opts.targetPath ?? process.cwd(),
+      runsDir: undefined,
+      lastAuditExitCode: undefined,
       auditMode: 'deep',
       forceDeep: false,
+      splitAgentView: false,
+      focusedPane: 'composer',
+      selectedAgentId: null,
+      agentListScroll: 0,
+      detailScrollOffset: 0,
+      viewportCols: 100,
+      viewportRows: 28,
       agents: [],
       findings: [],
       selectedFindingIdx: 0,
+      findingScroll: 0,
       preconditions: [],
       selectedPreconditionIdx: 0,
       patchDiffPreview: '',
@@ -300,15 +348,67 @@ export class TuiController {
     this.notify();
   }
 
+  setViewport(cols: number, rows: number): void {
+    this.state.viewportCols = Math.max(80, cols);
+    this.state.viewportRows = Math.max(20, rows);
+  }
+
+  private getOrCreateAgent(agentId: string): TuiAgentItem | undefined {
+    return this.state.agents.find((a) => a.agentId === agentId);
+  }
+
+  private appendAgentLog(agentId: string, kind: TuiAgentLogEntry['kind'], text: string): void {
+    const agent = this.getOrCreateAgent(agentId);
+    if (!agent) return;
+    agent.logs.push({ ts: shortTime(), kind, text });
+    if (agent.logs.length > 250) {
+      agent.logs.shift();
+    }
+  }
+
+  private ensureAgentSelectionVisible(): void {
+    const flat = flattenAgentTree(this.state.agents);
+    const items: Array<string | null> = [null, ...flat.map((x) => x.agent.agentId)];
+    const selIdx = Math.max(0, items.indexOf(this.state.selectedAgentId));
+    const chromeH = (this.state.auditRunning || this.state.benchRunning ? 1 : 0) + 4;
+    const layout = computeSplitLayout(this.state.viewportCols, this.state.viewportRows, chromeH);
+    const maxScroll = Math.max(0, items.length - layout.innerH);
+    if (selIdx < this.state.agentListScroll) {
+      this.state.agentListScroll = selIdx;
+    } else if (selIdx >= this.state.agentListScroll + layout.innerH) {
+      this.state.agentListScroll = selIdx - layout.innerH + 1;
+    }
+    this.state.agentListScroll = Math.max(0, Math.min(this.state.agentListScroll, maxScroll));
+  }
+
+  private requestStatsFor(modelRef: string) {
+    const stats = this.state.requestStats;
+    if (!stats.has(modelRef)) {
+      stats.set(modelRef, { responses: 0, forbidden: 0, limited: 0, retries: 0 });
+    }
+    return stats.get(modelRef)!;
+  }
+
   private applyEvent(ev: ShrikeEvent): void {
     switch (ev.type) {
       case 'run:started':
         this.state.auditRunning = true;
         this.state.currentRunId = ev.runId;
         this.state.currentStage = 'starting';
+        this.state.splitAgentView = true;
         this.state.agents = [];
+        this.state.requestStats.clear();
+        this.state.requestOffset = 0;
+        this.state.selectedAgentId = null;
+        this.state.agentListScroll = 0;
+        this.state.detailScrollOffset = 0;
         this.state.findings = [];
         this.state.selectedFindingIdx = 0;
+        this.state.findingScroll = 0;
+        this.state.preconditions = [];
+        this.state.selectedPreconditionIdx = 0;
+        this.state.findingsError = undefined;
+        this.state.patchDiffPreview = '';
         this.state.stats = {
           inputTokens: 0,
           outputTokens: 0,
@@ -335,23 +435,45 @@ export class TuiController {
         break;
       case 'agent:registered': {
         const idx = this.state.agents.findIndex((a) => a.agentId === ev.agentId);
-        const item = {
-          agentId: ev.agentId,
-          parentId: ev.parentId,
-          name: ev.name,
-          role: ev.role,
-          status: ev.status,
-        };
-        if (idx >= 0) this.state.agents[idx] = item;
-        else this.state.agents.push(item);
+        if (idx >= 0) {
+          const prev = this.state.agents[idx]!;
+          prev.parentId = ev.parentId;
+          prev.name = ev.name;
+          prev.role = ev.role;
+          prev.status = ev.status;
+        } else {
+          this.state.agents.push({
+            agentId: ev.agentId,
+            parentId: ev.parentId,
+            name: ev.name,
+            role: ev.role,
+            status: ev.status,
+            turn: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            toolCalls: 0,
+            findingsCount: 0,
+            startedAtMs: Date.now(),
+            logs: [{ ts: shortTime(), kind: 'status', text: `Registered ${ev.name} [${ev.role}]` }],
+          });
+        }
         this.notify();
         break;
       }
       case 'agent:status': {
-        const target = this.state.agents.find((a) => a.agentId === ev.agentId);
+        const target = this.getOrCreateAgent(ev.agentId);
         if (target) {
           target.status = ev.status;
           target.summary = ev.summary;
+          if (ev.status === 'completed' || ev.status === 'failed' || ev.status === 'stopped') {
+            target.endedAtMs = Date.now();
+          }
+          this.appendAgentLog(
+            ev.agentId,
+            ev.status === 'failed' ? 'tool_err' : 'status',
+            `status → ${ev.status}${ev.summary ? ` (${ev.summary})` : ''}`,
+          );
         }
         if (ev.status === 'failed') {
           this.appendBlock('error', [`Agent ${ev.agentId} failed: ${ev.summary ?? ''}`]);
@@ -360,15 +482,76 @@ export class TuiController {
         }
         break;
       }
-      case 'tool:call':
-        this.appendBlock('tool', [`${ev.agentId} → ${ev.toolName}()`]);
+      case 'agent:turn': {
+        const target = this.getOrCreateAgent(ev.agentId);
+        if (target) {
+          target.turn = ev.turn;
+          target.maxTurns = ev.maxTurns;
+          target.modelRef = `${ev.providerId}/${ev.modelId}`;
+          this.appendAgentLog(
+            ev.agentId,
+            'turn',
+            `Turn ${ev.turn}/${ev.maxTurns} (${ev.providerId}/${ev.modelId})`,
+          );
+        }
+        this.notify();
         break;
+      }
+      case 'provider:response': {
+        const stats = this.requestStatsFor(`${ev.providerId}/${ev.modelId}`);
+        stats.responses++;
+        if (ev.status === 403) stats.forbidden++;
+        if (ev.status === 429) stats.limited++;
+        stats.remainingRequests = ev.remainingRequests;
+        stats.requestLimit = ev.requestLimit;
+        this.notify();
+        break;
+      }
+      case 'agent:text': {
+        if (ev.retryAttempt) {
+          const agent = this.getOrCreateAgent(ev.agentId);
+          this.requestStatsFor(agent?.modelRef ?? 'unknown').retries++;
+        }
+        const compact = ev.text.replace(/\s+/g, ' ').trim();
+        if (compact) {
+          this.appendAgentLog(ev.agentId, 'text', compact);
+        }
+        this.notify();
+        break;
+      }
+      case 'tool:call': {
+        const target = this.getOrCreateAgent(ev.agentId);
+        if (target) {
+          target.toolCalls += 1;
+          target.lastTool = ev.toolName;
+        }
+        const detail = ev.argsSummary ? `${ev.toolName}(${ev.argsSummary})` : `${ev.toolName}()`;
+        this.appendAgentLog(ev.agentId, 'tool_call', detail);
+        this.appendBlock('tool', [`${ev.agentId} → ${detail}`]);
+        break;
+      }
       case 'tool:result':
+        this.appendAgentLog(
+          ev.agentId,
+          ev.success ? 'tool_ok' : 'tool_err',
+          `${ev.toolName} ${ev.success ? 'OK' : 'FAIL'}${ev.summary ? `: ${ev.summary}` : ''}`,
+        );
         if (!ev.success) {
           this.appendBlock('tool', [`${ev.agentId} ← ${ev.toolName} FAIL: ${ev.summary ?? ''}`]);
+        } else {
+          this.notify();
         }
         break;
       case 'finding:saved':
+        if (ev.agentId) {
+          const target = this.getOrCreateAgent(ev.agentId);
+          if (target) target.findingsCount += 1;
+          this.appendAgentLog(
+            ev.agentId,
+            'finding',
+            `[${ev.severity.toUpperCase()}] ${ev.findingId} ${ev.title} (${ev.state})`,
+          );
+        }
         this.appendBlock(
           'finding',
           [`category=${ev.category}  state=${ev.state}`],
@@ -381,11 +564,21 @@ export class TuiController {
         this.state.stats.outputTokens += ev.outputTokens;
         this.state.stats.cacheReadTokens += ev.cacheReadTokens;
         this.state.stats.estimatedUsd = ev.totalUsd;
+        if (ev.agentId) {
+          const target = this.getOrCreateAgent(ev.agentId);
+          if (target) {
+            target.inputTokens += ev.inputTokens;
+            target.outputTokens += ev.outputTokens;
+            target.cacheReadTokens += ev.cacheReadTokens;
+            target.modelRef = `${ev.providerId}/${ev.modelId}`;
+          }
+        }
         this.notify();
         break;
       case 'run:completed':
         this.state.auditRunning = false;
         this.state.currentStage = 'completed';
+        this.state.lastAuditExitCode = ev.exitCode;
         this.refreshCurrentRunArtifacts();
         this.appendBlock(
           'assistant',
@@ -399,6 +592,7 @@ export class TuiController {
       case 'run:failed':
         this.state.auditRunning = false;
         this.state.currentStage = 'failed';
+        this.state.lastAuditExitCode = 1;
         this.appendBlock('error', [`Run failed: ${ev.error}`]);
         break;
       default:
@@ -407,44 +601,54 @@ export class TuiController {
   }
 
   private loadLatestRunIfPresent(): void {
-    const runsRoot = resolve(process.cwd(), this.state.config.reporting.runsDir);
-    if (!existsSync(runsRoot)) return;
-    try {
-      const dirs = readdirSync(runsRoot, { withFileTypes: true })
-        .filter((d) => d.isDirectory())
-        .map((d) => d.name)
-        .sort();
-      const latest = dirs.at(-1);
-      if (!latest) return;
-      this.state.currentRunId = latest;
-      this.refreshCurrentRunArtifacts();
-    } catch {
-      // optional
+    let latest: { root: string; id: string; modified: number } | undefined;
+    for (const root of runRoots(this.state)) {
+      if (!existsSync(root)) continue;
+      try {
+        for (const entry of readdirSync(root, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          const dir = join(root, entry.name);
+          const db = join(dir, 'state', 'sessions.db');
+          if (!existsSync(db)) continue;
+          const meta = join(dir, 'run.json');
+          const modified = statSync(existsSync(meta) ? meta : db).mtimeMs;
+          if (!latest || modified > latest.modified) latest = { root, id: entry.name, modified };
+        }
+      } catch {
+        // Other configured run directories may still be readable.
+      }
     }
+    if (!latest) return;
+    this.state.currentRunId = latest.id;
+    this.state.runsDir = latest.root;
+    this.refreshCurrentRunArtifacts();
   }
 
   private refreshCurrentRunArtifacts(): void {
-    if (!this.state.currentRunId) return;
-    const runsRoot = resolve(process.cwd(), this.state.config.reporting.runsDir);
+    const state = this.state;
+    if (!state.currentRunId) return;
+    const root = resolve(state.runsDir ?? state.config.reporting.runsDir);
+    let store: RunStore | undefined;
     try {
-      const store = RunStore.openExisting(runsRoot, this.state.currentRunId);
-      this.state.findings = store.listFindings();
-      this.state.preconditions = store.listPreconditions();
-      this.state.selectedFindingIdx = Math.min(
-        this.state.selectedFindingIdx,
-        Math.max(0, this.state.findings.length - 1),
-      );
-      this.state.selectedPreconditionIdx = Math.min(
-        this.state.selectedPreconditionIdx,
-        Math.max(0, this.state.preconditions.length - 1),
-      );
-      const selected = this.state.findings[this.state.selectedFindingIdx];
-      this.state.patchDiffPreview = selected ? store.loadPatchDiff(selected.id) ?? '' : '';
-      store.close();
-      this.notify();
-    } catch {
-      // ignore
+      store = new RunStore(root, state.currentRunId, { readonly: true });
+      const selectedId = state.findings[state.selectedFindingIdx]?.id;
+      const findings = store.listFindings();
+      const preconditions = store.listPreconditions();
+      const index = Math.max(0, findings.findIndex(f => f.id === selectedId));
+      const selected = findings[index];
+      const diff = selected ? store.loadPatchDiff(selected.id) : null;
+      state.findings = findings;
+      state.preconditions = preconditions;
+      state.selectedFindingIdx = index;
+      state.selectedPreconditionIdx = Math.min(state.selectedPreconditionIdx, Math.max(0, preconditions.length - 1));
+      state.patchDiffPreview = diff ?? '';
+      state.findingsError = undefined;
+    } catch (err) {
+      state.findingsError = err instanceof Error ? err.message : String(err);
+    } finally {
+      store?.close();
     }
+    this.notify();
   }
 
   refreshDoctorView(): void {
@@ -610,34 +814,63 @@ export class TuiController {
     }
   }
 
-  async startAudit(targetArg?: string, extraOpts?: { forceDeep?: boolean }): Promise<void> {
+  async startAudit(targetArg?: string, extraOpts?: Partial<TuiAutoAuditOptions>): Promise<void> {
     if (this.state.auditRunning) {
-      this.appendBlock('system', ['An audit is already running. Press Ctrl+G to inspect agents.']);
+      this.appendBlock('system', ['An audit is already running. Click an agent or press Ctrl+G to inspect.']);
       return;
     }
-    const targetPath = resolve(targetArg?.trim() || this.state.targetPath);
+    const targetPath = resolve(targetArg?.trim() || extraOpts?.targetPath || this.state.targetPath);
     if (!existsSync(targetPath)) {
+      this.state.lastAuditExitCode = 1;
       this.appendBlock('error', [`Target path not found: ${targetPath}`]);
       return;
     }
     this.state.targetPath = targetPath;
     this.state.overlay = null;
+    this.state.auditMode = extraOpts?.mode ?? this.state.auditMode;
     this.state.forceDeep = extraOpts?.forceDeep ?? this.state.forceDeep;
+    this.state.runsDir = extraOpts?.runsDir;
+    this.state.lastAuditExitCode = undefined;
+    this.state.auditRunning = true;
+    this.state.splitAgentView = true;
+    this.state.focusedPane = 'agents';
+    this.state.selectedAgentId = null;
+    this.state.agentListScroll = 0;
+    this.state.detailScrollOffset = 0;
+    this.state.currentStage = 'starting';
+    this.notify();
+
     try {
       const router = new ModelRouter(this.state.config, undefined, { authStore: this.authStore });
-      await runAuditPipeline({
+      const res = await runAuditPipeline({
         targetPath,
         config: this.state.config,
         router,
-        mode: this.state.auditMode,
-        verifyMode: 'static-only',
+        runId: extraOpts?.runId,
+        runsDir: extraOpts?.runsDir,
+        briefPath: extraOpts?.briefPath,
+        entryFilter: extraOpts?.entryFilter,
+        scopeMode: extraOpts?.scopeMode,
+        diffBase: extraOpts?.diffBase,
+        mode: extraOpts?.mode ?? this.state.auditMode,
+        verifyMode: extraOpts?.verifyMode ?? this.state.config.sandbox.verifyMode,
+        maxBudgetUsd: extraOpts?.maxBudgetUsd,
+        failOn: extraOpts?.failOn,
+        formats: extraOpts?.formats,
+        liveTargetUrl: extraOpts?.liveTargetUrl,
+        enablePatch: extraOpts?.enablePatch,
         forceDeep: this.state.forceDeep,
         eventBus: this.eventBus,
       });
+      this.state.lastAuditExitCode = res.exitCode;
     } catch (err) {
+      const alreadyFailed = this.state.currentStage === 'failed';
       this.state.auditRunning = false;
       this.state.currentStage = 'failed';
-      this.appendBlock('error', [`Audit error: ${err instanceof Error ? err.message : String(err)}`]);
+      this.state.lastAuditExitCode = 1;
+      if (!alreadyFailed) {
+        this.appendBlock('error', [`Audit error: ${err instanceof Error ? err.message : String(err)}`]);
+      }
     }
   }
 
@@ -645,7 +878,7 @@ export class TuiController {
     const p = this.state.preconditions[this.state.selectedPreconditionIdx];
     if (!p || !this.state.currentRunId) return;
     try {
-      const runsRoot = resolve(process.cwd(), this.state.config.reporting.runsDir);
+      const runsRoot = resolve(process.cwd(), this.state.runsDir ?? this.state.config.reporting.runsDir);
       const store = RunStore.openExisting(runsRoot, this.state.currentRunId);
       applyPreconditionDecisions(store, this.state.currentRunId, [
         { id: p.id, status, evidence: `Confirmed via TUI (${shortTime()})` },
@@ -957,9 +1190,83 @@ export class TuiController {
     }
   }
 
+  private pauseView(): void {
+    if (this.state.pausedView) return;
+    try {
+      this.state.pausedView = saveView(this.state);
+      this.state.composerText = '';
+      this.state.autocompleteIdx = 0;
+      this.notify();
+    } catch (err) {
+      this.appendBlock('error', [`会话保存失败：${String(err)}`]);
+    }
+  }
+
+  private returnToLiveView(): void {
+    const paused = this.state.pausedView;
+    if (!paused) return;
+    this.state.composerText = paused.draft;
+    this.state.pausedView = undefined;
+    this.state.overlay = null;
+    this.notify();
+  }
+
+  private openSession(entry: TuiState['sessions'][number]): void {
+    this.state.sessionOffset = 0;
+    try {
+      if (entry.kind === 'run') {
+        this.state.sessionLines = sessionTimeline(entry);
+        return;
+      }
+      if (entry.id === this.state.pausedView?.id) {
+        this.returnToLiveView();
+        return;
+      }
+      const view = loadView(entry.dir);
+      if (this.state.auditRunning || this.state.benchRunning) {
+        this.state.sessionLines = [entry.label, ...view.transcript.flatMap(block => block.lines)];
+        return;
+      }
+      if (!this.state.pausedView && this.state.composerText) saveView(this.state);
+      this.state.transcript = view.transcript;
+      this.nextBlockId = Math.max(0, ...view.transcript.map(block => block.id)) + 1;
+      this.state.composerText = view.draft;
+      this.state.autocompleteIdx = 0;
+      this.state.scrollOffset = view.scrollOffset;
+      this.state.splitAgentView = false;
+      this.state.focusedPane = 'composer';
+      this.state.pausedView = undefined;
+      this.state.overlay = null;
+    } catch (err) {
+      this.state.sessionLines = [`会话切换失败：${String(err)}`];
+    }
+  }
+
+  private showSessions(query: string, direct: boolean): void {
+    try {
+      this.state.sessions = listSessions(this.state);
+      this.state.sessionSearch = query;
+      this.state.sessionIndex = 0;
+      this.state.sessionLines = undefined;
+      this.state.overlay = 'sessions';
+      const matches = matchingSessions(this.state);
+      if (direct && query && matches.length === 1 && matches[0]!.id.startsWith(query)) {
+        this.openSession(matches[0]!);
+      }
+    } catch (err) {
+      this.appendBlock('error', [`读取历史会话失败：${String(err)}`]);
+    }
+    this.notify();
+  }
+
   async executeCommand(raw: string): Promise<void> {
     const input = raw.trim();
     if (!input) return;
+    if (input === '/pause') return this.pauseView();
+    if (input === '/resume' && this.state.pausedView) return this.returnToLiveView();
+    if (/^\/(resume|sessions)(?:\s|$)/.test(input)) {
+      return this.showSessions(input.replace(/^\/\w+\s*/, ''), input.startsWith('/resume'));
+    }
 
     this.appendBlock('user', [input]);
 
@@ -995,8 +1302,12 @@ export class TuiController {
           [
             '/audit [path] [--deep]                  启动白盒审计',
             '/login [provider]                       登录订阅或 API Provider（凭据存 ~/.shrike/auth.db）',
-            '/logout [provider]                      注销已保存的 Provider 凭据',
-            '/models (Ctrl+P)                        打开 Model Hub（Roles / Providers / Presets）',
+            '/logout [provider]                      选择账号退出，指定 Provider 时退出其全部账号',
+            '/models (Ctrl+P)                        打开 Model Hub',
+            '/requests                               查看本次运行的 HTTP 响应、重试和额度',
+            '/pause (Ctrl+Z)                         保存并暂停会话视图，后台任务继续',
+            '/resume [ID]                            恢复会话视图或选择历史记录',
+            '/sessions [搜索词]                      浏览已保存的会话与运行日志',
             '/findings (Ctrl+O)                      打开缺陷与前置条件确认',
             '/bench [run] (Ctrl+B)                   查看或运行 golden-appsec 基线',
             '/agents (Ctrl+G)                        打开实时 Agent 拓扑图',
@@ -1018,6 +1329,12 @@ export class TuiController {
         } else {
           this.logoutProvider(args[0]);
         }
+        break;
+      case 'requests':
+        this.state.overlay = 'models';
+        this.state.modelHubTab = 'requests';
+        this.state.modelPickerOpen = false;
+        this.state.providerEditor = null;
         break;
       case 'models':
       case 'config':
@@ -1114,8 +1431,34 @@ export class TuiController {
       }
       case 'audit': {
         const forceDeep = args.includes('--force-deep') || args.includes('--deep');
-        const target = args.find((a) => !a.startsWith('-'));
-        void this.startAudit(target, { forceDeep });
+        const enablePatch = args.includes('--patch');
+        const getArg = (flag: string) => {
+          const i = args.indexOf(flag);
+          return i >= 0 && i + 1 < args.length ? args[i + 1] : undefined;
+        };
+        const verifyRaw = getArg('--verify') as 'auto' | 'dynamic' | 'static-only' | undefined;
+        const modeRaw = getArg('--mode') as 'quick' | 'standard' | 'deep' | undefined;
+        const runsDirArg = getArg('--runs-dir');
+        const valueFlags = new Set(['--verify', '--mode', '--runs-dir']);
+        const positionals: string[] = [];
+        for (let i = 0; i < args.length; i++) {
+          const a = args[i]!;
+          if (valueFlags.has(a)) {
+            i += 1;
+            continue;
+          }
+          if (!a.startsWith('-')) positionals.push(a);
+        }
+        const liveTargetUrl = positionals.find((p) => /^https?:\/\//i.test(p));
+        const target = positionals.find((p) => !/^https?:\/\//i.test(p));
+        void this.startAudit(target, {
+          forceDeep,
+          enablePatch,
+          verifyMode: verifyRaw,
+          mode: modeRaw,
+          runsDir: runsDirArg,
+          liveTargetUrl,
+        });
         break;
       }
       default:
@@ -1366,6 +1709,14 @@ export class TuiController {
       this.notify();
       return;
     }
+    if (this.state.modelHubTab === 'requests') {
+      if (key.name === 'up') this.state.requestOffset = Math.max(0, this.state.requestOffset - 1);
+      if (key.name === 'down' && this.state.requestOffset + 1 < this.state.requestStats.size) {
+        this.state.requestOffset++;
+      }
+      this.notify();
+      return;
+    }
     if (key.char === 's') {
       this.saveCurrentConfig();
       return;
@@ -1477,7 +1828,60 @@ export class TuiController {
     this.notify();
   }
 
+  private handleSessionKey(key: KeypressEvent): void {
+    const state = this.state;
+    const delta = key.name === 'down' ? 1 : key.name === 'up' ? -1 : 0;
+    if (state.sessionLines) {
+      const page = Math.max(8, state.viewportRows - 6);
+      const last = Math.max(0, state.sessionLines.length - page);
+      const step = key.name === 'pageup' ? -page : key.name === 'pagedown' ? page : delta;
+      state.sessionOffset = Math.max(0, Math.min(last, state.sessionOffset + step));
+      if (key.name === 'escape') state.sessionLines = undefined;
+    } else if (key.name === 'escape') {
+      state.overlay = null;
+    } else if (key.name === 'backspace' || key.name === 'char') {
+      state.sessionSearch = key.name === 'backspace' ? state.sessionSearch.slice(0, -1) : state.sessionSearch + (key.char ?? '');
+      state.sessionIndex = 0;
+    } else {
+      const sessions = matchingSessions(state);
+      state.sessionIndex = Math.max(0, Math.min(sessions.length - 1, state.sessionIndex + delta));
+      const selected = sessions[state.sessionIndex];
+      if (key.name === 'enter' && selected) this.openSession(selected);
+    }
+    this.notify();
+  }
+
   async handleKey(key: KeypressEvent): Promise<void> {
+    if (key.name === 'ctrl-z') {
+      if (this.state.pausedView) this.returnToLiveView();
+      else if (!this.state.overlay) this.pauseView();
+      return;
+    }
+    if (this.state.pausedView && key.name !== 'ctrl-d') {
+      if (this.state.overlay === 'sessions') {
+        if (key.name === 'ctrl-c') this.state.overlay = null;
+        else this.handleSessionKey(key);
+        this.notify();
+        return;
+      }
+      const state = this.state;
+      if (key.name === 'escape' || (key.name === 'enter' && !state.composerText)) {
+        this.returnToLiveView();
+      } else if (key.name === 'enter') {
+        const command = state.composerText.trim();
+        state.composerText = '';
+        if (/^\/(resume|sessions)(?:\s|$)/.test(command) || command === '/quit') {
+          await this.executeCommand(command);
+        } else state.composerText = command;
+      } else if (key.name === 'pageup' || key.name === 'pagedown') {
+        const view = this.state.pausedView;
+        view.scrollOffset = Math.max(0, view.scrollOffset + (key.name === 'pageup' ? 6 : -6));
+      } else if (key.name === 'char') state.composerText += key.char ?? '';
+      else if (key.name === 'backspace') state.composerText = state.composerText.slice(0, -1);
+      else if (key.name === 'ctrl-c') state.composerText = '';
+      this.notify();
+      return;
+    }
     // Global exit shortcuts (OMP behavior: Ctrl+C clears composer first)
     if (key.name === 'ctrl-d') {
       this.state.shouldQuit = true;
@@ -1525,7 +1929,12 @@ export class TuiController {
       return;
     }
     if (key.name === 'ctrl-g') {
-      this.state.overlay = this.state.overlay === 'agents' ? null : 'agents';
+      if (this.state.overlay === null && this.state.agents.length > 0) {
+        this.state.splitAgentView = !this.state.splitAgentView;
+        this.state.focusedPane = this.state.splitAgentView ? 'agents' : 'composer';
+      } else {
+        this.state.overlay = this.state.overlay === 'agents' ? null : 'agents';
+      }
       this.notify();
       return;
     }
@@ -1537,6 +1946,10 @@ export class TuiController {
     }
 
     // Active floating overlay intercepts keys
+    if (this.state.overlay === 'sessions') {
+      this.handleSessionKey(key);
+      return;
+    }
     if (this.state.overlay === 'models') {
       await this.handleModelHubKey(key);
       return;
@@ -1563,14 +1976,19 @@ export class TuiController {
     }
     if (this.state.overlay === 'findings') {
       if (key.name === 'escape') this.state.overlay = null;
-      else if (key.name === 'up' && this.state.findings.length > 0) {
-        this.state.selectedFindingIdx =
-          (this.state.selectedFindingIdx - 1 + this.state.findings.length) %
-          this.state.findings.length;
+      else if (key.name === 'pageup' || key.name === 'pagedown') {
+        const page = findingPageSize(this.state, Math.max(10, this.state.viewportRows - 4));
+        const last = Math.max(0, findingDetailLines(this.state, Math.min(this.state.viewportCols - 4, 108)).length - page);
+        this.state.findingScroll = Math.max(0, Math.min(last, this.state.findingScroll + (key.name === 'pageup' ? -page : page)));
+      } else if (key.name === 'tab' && this.state.preconditions.length) {
+        this.state.selectedPreconditionIdx = (this.state.selectedPreconditionIdx + 1) % this.state.preconditions.length;
+      } else if ((key.name === 'up' || key.name === 'down') && this.state.findings.length) {
+        const count = this.state.findings.length;
+        const delta = key.name === 'up' ? -1 : 1;
+        this.state.selectedFindingIdx = (this.state.selectedFindingIdx + count + delta) % count;
+        this.state.findingScroll = 0;
         this.refreshCurrentRunArtifacts();
-      } else if (key.name === 'down' && this.state.findings.length > 0) {
-        this.state.selectedFindingIdx =
-          (this.state.selectedFindingIdx + 1) % this.state.findings.length;
+      } else if (key.char === 'r') {
         this.refreshCurrentRunArtifacts();
       } else if (key.char === 'p') {
         await this.confirmSelectedPrecondition('protected');
@@ -1599,6 +2017,168 @@ export class TuiController {
       return;
     }
 
+    // Mouse support for split subagent tree & inspector
+    if (key.name === 'mouse' && key.mouse) {
+      if (this.state.overlay !== null || !this.state.splitAgentView) return;
+      const m = key.mouse;
+      const chromeH = (this.state.auditRunning || this.state.benchRunning ? 1 : 0) + 4;
+      const layout = computeSplitLayout(this.state.viewportCols, this.state.viewportRows, chromeH);
+
+      if (m.button === 'wheel_up' || m.button === 'wheel_down') {
+        const delta = m.button === 'wheel_up' ? 3 : -3;
+        if (m.col <= layout.leftW) {
+          const totalRows = 1 + flattenAgentTree(this.state.agents).length;
+          const maxListScroll = Math.max(0, totalRows - layout.innerH);
+          this.state.agentListScroll = Math.max(
+            0,
+            Math.min(this.state.agentListScroll - delta, maxListScroll),
+          );
+        } else if (this.state.selectedAgentId === null) {
+          this.state.scrollOffset = Math.max(0, this.state.scrollOffset + delta);
+        } else {
+          this.state.detailScrollOffset = Math.max(0, this.state.detailScrollOffset + delta);
+        }
+        this.notify();
+        return;
+      }
+
+      if (m.button === 'left' && !m.release) {
+        if (
+          m.row >= layout.listStartRow &&
+          m.row < layout.listStartRow + layout.innerH &&
+          m.col <= layout.leftW
+        ) {
+          const clickedRow = m.row - layout.listStartRow + this.state.agentListScroll;
+          const flat = flattenAgentTree(this.state.agents);
+          const items: Array<string | null> = [null, ...flat.map((x) => x.agent.agentId)];
+          if (clickedRow >= 0 && clickedRow < items.length) {
+            this.state.selectedAgentId = items[clickedRow] ?? null;
+            this.state.detailScrollOffset = 0;
+            this.state.focusedPane = 'agents';
+            this.notify();
+          }
+        } else if (m.row >= 1 && m.row <= layout.mainH && m.col > layout.leftW) {
+          this.state.focusedPane = 'detail';
+          this.notify();
+        } else if (m.row >= layout.composerTopRow) {
+          this.state.focusedPane = 'composer';
+          this.notify();
+        }
+      }
+      return;
+    }
+
+    // Split subagent pane keyboard navigation
+    if (this.state.splitAgentView) {
+      const composerMatches =
+        this.state.focusedPane === 'composer' ? matchSlashCommands(this.state.composerText) : [];
+      if (key.name === 'tab' && !(this.state.focusedPane === 'composer' && composerMatches.length > 0)) {
+        const order = ['agents', 'detail', 'composer'] as const;
+        const nextIdx = (order.indexOf(this.state.focusedPane) + 1) % order.length;
+        this.state.focusedPane = order[nextIdx]!;
+        this.notify();
+        return;
+      }
+
+      if (this.state.focusedPane === 'agents') {
+        const flat = flattenAgentTree(this.state.agents);
+        const items: Array<string | null> = [null, ...flat.map((x) => x.agent.agentId)];
+        const curIdx = Math.max(0, items.indexOf(this.state.selectedAgentId));
+        if (key.name === 'up' || key.char === 'k') {
+          const nextIdx = (curIdx - 1 + items.length) % items.length;
+          this.state.selectedAgentId = items[nextIdx] ?? null;
+          this.state.detailScrollOffset = 0;
+          this.ensureAgentSelectionVisible();
+          this.notify();
+          return;
+        }
+        if (key.name === 'down' || key.char === 'j') {
+          const nextIdx = (curIdx + 1) % items.length;
+          this.state.selectedAgentId = items[nextIdx] ?? null;
+          this.state.detailScrollOffset = 0;
+          this.ensureAgentSelectionVisible();
+          this.notify();
+          return;
+        }
+        if (key.name === 'enter' || key.name === 'right') {
+          this.state.focusedPane = 'detail';
+          this.notify();
+          return;
+        }
+        if (key.name === 'pageup') {
+          if (this.state.selectedAgentId === null) this.state.scrollOffset += 6;
+          else this.state.detailScrollOffset += 6;
+          this.notify();
+          return;
+        }
+        if (key.name === 'pagedown') {
+          if (this.state.selectedAgentId === null) {
+            this.state.scrollOffset = Math.max(0, this.state.scrollOffset - 6);
+          } else {
+            this.state.detailScrollOffset = Math.max(0, this.state.detailScrollOffset - 6);
+          }
+          this.notify();
+          return;
+        }
+        if (key.name === 'escape') {
+          this.state.focusedPane = 'composer';
+          this.notify();
+          return;
+        }
+        if (key.name === 'char' && key.char === '/') {
+          this.state.focusedPane = 'composer';
+          this.state.composerText = '/';
+          this.state.autocompleteIdx = 0;
+          this.notify();
+          return;
+        }
+        return;
+      }
+
+      if (this.state.focusedPane === 'detail') {
+        const scrollBy = (delta: number) => {
+          if (this.state.selectedAgentId === null) {
+            this.state.scrollOffset = Math.max(0, this.state.scrollOffset + delta);
+          } else {
+            this.state.detailScrollOffset = Math.max(0, this.state.detailScrollOffset + delta);
+          }
+        };
+        if (key.name === 'up' || key.char === 'k') {
+          scrollBy(1);
+          this.notify();
+          return;
+        }
+        if (key.name === 'down' || key.char === 'j') {
+          scrollBy(-1);
+          this.notify();
+          return;
+        }
+        if (key.name === 'pageup') {
+          scrollBy(6);
+          this.notify();
+          return;
+        }
+        if (key.name === 'pagedown') {
+          scrollBy(-6);
+          this.notify();
+          return;
+        }
+        if (key.name === 'left' || key.name === 'escape') {
+          this.state.focusedPane = 'agents';
+          this.notify();
+          return;
+        }
+        if (key.name === 'char' && key.char === '/') {
+          this.state.focusedPane = 'composer';
+          this.state.composerText = '/';
+          this.state.autocompleteIdx = 0;
+          this.notify();
+          return;
+        }
+        return;
+      }
+    }
+
     // Always-focused composer mode
     const matches = matchSlashCommands(this.state.composerText);
     if (key.name === 'pageup') {
@@ -1615,6 +2195,9 @@ export class TuiController {
       if (this.state.composerText.length > 0) {
         this.state.composerText = '';
         this.state.autocompleteIdx = 0;
+        this.notify();
+      } else if (this.state.splitAgentView) {
+        this.state.focusedPane = 'agents';
         this.notify();
       }
       return;

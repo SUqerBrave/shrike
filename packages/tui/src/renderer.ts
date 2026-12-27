@@ -12,7 +12,8 @@ import {
 import { ALL_MODEL_ROLES, type ProviderConfig } from '@shrike/schema';
 import { displayWidth, padRight, style, wrapText } from './ansi';
 import { matchSlashCommands } from './commands';
-import type { TuiAgentItem, TuiState } from './state';
+import { matchingSessions } from './sessions';
+import type { ModelHubTab, TuiAgentItem, TuiAgentLogEntry, TuiState } from './state';
 
 const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
@@ -322,6 +323,10 @@ function buildTranscriptLines(state: TuiState, width: number): string[] {
 }
 
 function buildDockLines(state: TuiState, width: number): string[] {
+  if (state.pausedView) {
+    const status = state.auditRunning || state.benchRunning ? '后台任务继续运行' : '无运行中任务';
+    return [padRight(style.yellow(` 会话视图已暂停 · ${state.pausedView.id.slice(0, 8)} · ${status} · Enter 恢复 · /sessions`), width)];
+  }
   if (!state.auditRunning && !state.benchRunning) return [];
   const spin = SPINNER[state.tick % SPINNER.length]!;
   const runningAgents = state.agents.filter((a) => a.status === 'running').length;
@@ -332,7 +337,8 @@ function buildDockLines(state: TuiState, width: number): string[] {
   const text = state.benchRunning
     ? ` ${style.cyan(spin)} ${style.bold('Benchmark running')} · golden-appsec static-baseline`
     : ` ${style.cyan(spin)} ${style.bold(state.currentStage)} · agents ${runningAgents} active / ${doneAgents} done · findings ${state.findings.length} · ${elapsed} ${style.dim('· Ctrl+G agents')}`;
-  return [padRight(style.surface(text), width)];
+  const hint = ' Ctrl+Z 暂停视图 ';
+  return [style.surface(padRight(text, width - displayWidth(hint)) + hint)];
 }
 
 function buildAutocompleteLines(state: TuiState, width: number): string[] {
@@ -364,15 +370,23 @@ function buildStatusLine(state: TuiState, width: number): string {
     ? style.green('strict')
     : style.red('open');
   const scrollHint = state.scrollOffset > 0 ? style.yellow(` ↑${state.scrollOffset}`) : '';
-  const line = ` ${style.bold('shrike')} · ${dir} · deep:${style.cyan(shortModel(deep.primary))}(${deep.effort}) · triage:${shortModel(triage.primary)} · zone:${zone} · ${tokStr}${dirty}${scrollHint} ${style.dim('│ Ctrl+P models · Ctrl+O findings · Ctrl+B bench · Ctrl+G agents')}`;
+  const active = state.findings.filter(f => f.state !== 'RuledOut');
+  const high = active.filter(f => f.severity === 'high').length;
+  const ruledOut = state.findings.length - active.length;
+  let findings = '0';
+  if (active.length) findings = `${style.red(high + ' HIGH')} · ${style.yellow((active.length - high) + ' MED')}`;
+  if (ruledOut) findings += ` · ${ruledOut} 已排除`;
+  if (state.findingsError) findings = style.red('读取失败');
+  const line = ` ${style.bold('shrike')} · Ctrl+O Findings ${findings} · ${dir} · deep:${style.cyan(shortModel(deep.primary))}(${deep.effort}) · triage:${shortModel(triage.primary)} · zone:${zone} · ${tokStr}${dirty}${scrollHint} ${style.dim('│ Ctrl+P models · Ctrl+B bench · Ctrl+G agents')}`;
   return padRight(style.surface(line), width);
 }
 
 function renderModelHubOverlay(state: TuiState, width: number, maxH: number): string[] {
-  const tabs: Array<['roles' | 'providers' | 'presets', string]> = [
+  const tabs: Array<[ModelHubTab, string]> = [
     ['roles', 'Roles (7)'],
     ['providers', `Providers (${Object.keys(state.config.providers).length})`],
     ['presets', 'Presets (4)'],
+    ['requests', 'Requests'],
   ];
   const tabHeader = tabs
     .map(([id, label]) =>
@@ -382,6 +396,30 @@ function renderModelHubOverlay(state: TuiState, width: number, maxH: number): st
 
   const lines: string[] = [` ${tabHeader}`, style.border('─'.repeat(Math.max(10, width - 4)))];
 
+  if (state.modelHubTab === 'requests') {
+    const workers = state.agents.filter((agent) => agent.parentId !== null);
+    const running = state.auditRunning ? workers.filter((agent) => agent.status === 'running').length : 0;
+    const waiting = state.auditRunning ? workers.filter((agent) => agent.status === 'waiting').length : 0;
+    const failed = workers.filter((agent) => agent.status === 'failed');
+    const limited = failed.filter((agent) => /^HTTP 429\b/.test(agent.summary ?? '')).length;
+    const forbidden = failed.filter((agent) => /^HTTP 403\b/.test(agent.summary ?? '')).length;
+    lines.push(
+      `  子 Agent  运行 ${running} · 等待 ${waiting} · 失败 ${failed.length} (429: ${limited}, 403: ${forbidden})`,
+      style.dim('  额度为最近响应中的剩余请求数 / 上限，缺失时显示 —'),
+      '',
+      style.dim('  HTTP  429  403 重试  额度        Provider / Model'),
+    );
+    if (!state.requestStats.size) lines.push('  本次会话尚无请求记录');
+    const rows = [...state.requestStats].slice(state.requestOffset);
+    for (const [model, stats] of rows) {
+      const quota = `${stats.remainingRequests ?? '—'}/${stats.requestLimit ?? '—'}`;
+      const counts = [stats.responses, stats.limited, stats.forbidden, stats.retries]
+        .map((n, index) => String(n).padStart(index === 0 ? 5 : 4)).join(' ');
+      lines.push(` ${counts}  ${quota.padEnd(11)} ${model}`);
+    }
+    return roundedBox('Model Hub', lines.slice(0, maxH - 2), width, true,
+      'Tab 切换 · ↑/↓ 滚动 · Esc 关闭');
+  }
   if (state.modelHubTab === 'roles') {
     lines.push(style.dim('  #  Role              Zone                Effort   Primary'));
     ALL_MODEL_ROLES.forEach((role, idx) => {
@@ -573,50 +611,59 @@ function renderLoginOverlay(state: TuiState, width: number, maxH: number): strin
   );
 }
 
+export function findingDetailLines(state: TuiState, width: number): string[] {
+  const finding = state.findings[state.selectedFindingIdx];
+  if (!finding) return [];
+  const content = [
+    finding.title,
+    `${finding.id} · ${finding.category} · ${finding.state} · confidence ${finding.confidence}`,
+    ...finding.callChain.map(c => `→ ${c.file}:${c.startLine}-${c.endLine} ${c.symbol}`),
+    `Root cause: ${finding.rootCause}`,
+    `Impact: ${finding.businessImpact}`,
+    `Fix: ${finding.remediationAdvice}`,
+  ];
+  if (finding.verificationSummary) content.push(`Verification: ${finding.verificationSummary}`);
+  if (state.patchDiffPreview) content.push('Patch diff', state.patchDiffPreview);
+  return content.flatMap(line => wrapText(line.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, ' '), width - 6))
+    .map(line => '  ' + line);
+}
+
+export function findingPageSize(state: TuiState, maxH: number): number {
+  const count = Math.min(6, state.findings.length, Math.floor(maxH / 4));
+  return Math.max(1, maxH - 4 - count - Number(state.preconditions.length > 0)
+    - Number(Boolean(state.statusNotice)) - Number(Boolean(state.findingsError)));
+}
+
 function renderFindingsOverlay(state: TuiState, width: number, maxH: number): string[] {
-  const lines: string[] = [];
-  if (state.findings.length === 0) {
-    lines.push(style.muted('  No findings loaded yet. Run /audit <path> to start.'));
-  } else {
-    lines.push(style.dim('  Findings:'));
-    state.findings.slice(0, 6).forEach((f, idx) => {
-      const sev = f.severity === 'high' ? style.red('HIGH') : style.yellow('MED ');
-      const row = `  [${sev}] ${f.id} ${f.state} · ${f.title}`;
-      lines.push(idx === state.selectedFindingIdx ? style.selected(row) : row);
+  const lines: string[] = [style.dim(`  Run  ${state.currentRunId ?? '—'}`)];
+  if (state.findingsError) lines.push(style.red(`  读取失败 · ${state.findingsError}`));
+  const index = state.selectedFindingIdx;
+  const total = state.findings.length;
+  if (total) {
+    const count = Math.min(6, total, Math.floor(maxH / 4));
+    const start = Math.max(0, Math.min(index - Math.floor(count / 2), total - count));
+    state.findings.slice(start, start + count).forEach((finding, offset) => {
+      const high = finding.severity === 'high';
+      const severity = finding.state === 'RuledOut' ? '已排除' : high ? 'HIGH' : 'MED ';
+      const row = `[${severity}] ${finding.title.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')}`;
+      if (start + offset === index) lines.push(style.selected(' > ' + row));
+      else lines.push('   ' + (high ? style.red(row) : style.yellow(row)));
     });
-    const sel = state.findings[state.selectedFindingIdx];
-    if (sel) {
-      lines.push('', style.border('─'.repeat(Math.max(10, width - 4))));
-      lines.push(`  ${style.bold(sel.title)} (${sel.category} · ${sel.state})`);
-      for (const c of sel.callChain.slice(0, 4)) {
-        lines.push(`  ${style.cyan('→')} ${c.file}:${c.startLine}-${c.endLine} ${style.dim(c.symbol)}`);
-      }
-      lines.push(`  ${style.dim('Root cause:')} ${sel.rootCause.slice(0, Math.max(40, width - 18))}`);
-      lines.push(`  ${style.dim('Fix:')} ${sel.remediationAdvice.slice(0, Math.max(40, width - 12))}`);
-    }
+    const details = findingDetailLines(state, width);
+    const page = findingPageSize(state, maxH);
+    const top = Math.min(state.findingScroll, Math.max(0, details.length - page));
+    lines.push(style.dim(`  ${index + 1}/${total} · 详情 ${top + 1}–${Math.min(top + page, details.length)}/${details.length}`));
+    lines.push(...details.slice(top, top + page));
+  } else if (!state.findingsError) {
+    lines.push(style.muted(state.auditRunning ? '  正在运行，发现记录会自动显示。' : '  当前没有发现记录。'));
   }
-  if (state.preconditions.length > 0) {
-    lines.push('', style.dim('  Preconditions [p: protected · u: unprotected]:'));
-    state.preconditions.slice(0, 4).forEach((p, idx) => {
-      const st =
-        p.status === 'protected'
-          ? style.green('PROT')
-          : p.status === 'unprotected'
-            ? style.red('OPEN')
-            : style.yellow('PEND');
-      const row = `  [${st}] ${p.id} ${p.statement}`;
-      lines.push(idx === state.selectedPreconditionIdx ? style.selected(row) : row);
-    });
-  }
-  if (state.statusNotice) {
-    lines.push('', `  ${style.yellow(state.statusNotice)}`);
-  }
+  const pre = state.preconditions[state.selectedPreconditionIdx];
+  if (pre) lines.push(`  前置条件 ${state.selectedPreconditionIdx + 1}/${state.preconditions.length} [${pre.status}] ${pre.statement}`);
+  if (state.statusNotice) lines.push(style.yellow('  ' + state.statusNotice));
+  const actions = pre ? ' · Tab 条件 · p 已保护 · u 未保护' : '';
   return roundedBox(
-    `Findings (${state.findings.length}) & Preconditions (${state.preconditions.length})`,
-    lines.slice(0, Math.max(8, maxH - 2)),
-    width,
-    true,
-    '↑/↓ finding · p protected · u unprotected · Esc close',
+    `Findings (${total}) & Preconditions (${state.preconditions.length})`,
+    lines, width, true, `↑/↓ 选择 · PgUp/Dn 详情${actions} · r 刷新 · Esc`,
   );
 }
 
@@ -648,35 +695,242 @@ function renderBenchOverlay(state: TuiState, width: number, maxH: number): strin
   );
 }
 
-function formatAgentLines(agents: readonly TuiAgentItem[], tick: number): string[] {
-  if (agents.length === 0) {
-    return [style.muted('  No active agents. Run /audit <path> to start.')];
-  }
-  const icon = (s: TuiAgentItem['status']) =>
-    s === 'running'
-      ? style.cyan(SPINNER[tick % SPINNER.length]!)
-      : s === 'completed'
-        ? style.green('✓')
-        : s === 'failed'
-          ? style.red('✗')
-          : style.yellow('◌');
-  const out: string[] = [];
+export interface SplitLayout {
+  readonly leftW: number;
+  readonly rightW: number;
+  readonly mainH: number;
+  readonly innerH: number;
+  readonly listStartRow: number; // 1-indexed row of first selectable row in left pane
+  readonly composerTopRow: number; // 1-indexed row of top border of composer box
+}
+
+export function computeSplitLayout(colsInput: number, rowsInput: number, chromeH: number): SplitLayout {
+  const cols = Math.max(80, colsInput);
+  const rows = Math.max(20, rowsInput);
+  const leftW = Math.max(30, Math.min(44, Math.floor(cols * 0.35)));
+  const rightW = cols - leftW;
+  const mainH = Math.max(6, rows - chromeH);
+  const innerH = Math.max(4, mainH - 2);
+  return {
+    leftW,
+    rightW,
+    mainH,
+    innerH,
+    listStartRow: 2,
+    composerTopRow: Math.max(1, rows - 3),
+  };
+}
+
+export function flattenAgentTree(
+  agents: readonly TuiAgentItem[],
+): Array<{ agent: TuiAgentItem; depth: number }> {
+  const out: Array<{ agent: TuiAgentItem; depth: number }> = [];
+  const visited = new Set<string>();
   const visit = (parentId: string | null, depth: number) => {
     for (const a of agents) {
+      if (visited.has(a.agentId)) continue;
       if (a.parentId !== parentId) continue;
-      out.push(
-        `  ${'  '.repeat(Math.min(depth, 4))}${icon(a.status)} ${a.name} ${style.dim(`[${a.role}]`)}${a.summary ? style.muted(` · ${a.summary.slice(0, 28)}`) : ''}`,
-      );
+      visited.add(a.agentId);
+      out.push({ agent: a, depth });
       visit(a.agentId, depth + 1);
     }
   };
   visit(null, 0);
-  if (out.length === 0) {
-    for (const a of agents) {
-      out.push(`  ${icon(a.status)} ${a.name} ${style.dim(`[${a.role}]`)}`);
+  for (const a of agents) {
+    if (!visited.has(a.agentId)) {
+      visited.add(a.agentId);
+      out.push({ agent: a, depth: 0 });
     }
   }
   return out;
+}
+
+function agentStatusIcon(s: TuiAgentItem['status'], tick: number): string {
+  return s === 'running'
+    ? style.cyan(SPINNER[tick % SPINNER.length]!)
+    : s === 'completed'
+      ? style.green('✓')
+      : s === 'failed'
+        ? style.red('✗')
+        : style.yellow('◌');
+}
+
+function formatAgentLogLines(logs: readonly TuiAgentLogEntry[], maxW: number): string[] {
+  if (logs.length === 0) {
+    return [style.muted(' Waiting for agent activity…')];
+  }
+  const out: string[] = [];
+  for (const entry of logs) {
+    const ts = style.dim(entry.ts);
+    let prefix: string;
+    let body: string;
+    switch (entry.kind) {
+      case 'turn':
+        prefix = style.accent('▸');
+        body = style.bold(entry.text);
+        break;
+      case 'tool_call':
+        prefix = style.cyan('⚙');
+        body = entry.text;
+        break;
+      case 'tool_ok':
+        prefix = style.green('✓');
+        body = style.muted(entry.text);
+        break;
+      case 'tool_err':
+        prefix = style.red('✗');
+        body = style.red(entry.text);
+        break;
+      case 'finding':
+        prefix = style.yellow('▲');
+        body = style.yellow(entry.text);
+        break;
+      case 'status':
+        prefix = style.muted('•');
+        body = style.muted(entry.text);
+        break;
+      case 'text':
+      default:
+        prefix = style.accent('·');
+        body = entry.text;
+        break;
+    }
+    const wrapped = wrapText(`${body}`, Math.max(12, maxW - 13));
+    wrapped.forEach((line, idx) => {
+      if (idx === 0) {
+        out.push(` ${ts} ${prefix} ${line}`);
+      } else {
+        out.push(`            ${line}`);
+      }
+    });
+  }
+  return out;
+}
+
+function buildSplitAgentRows(
+  state: TuiState,
+  layout: SplitLayout,
+): string[] {
+  const { leftW, rightW, innerH } = layout;
+  const flat = flattenAgentTree(state.agents);
+  const runningCount = state.agents.filter((a) => a.status === 'running').length;
+  const totalCount = state.agents.length;
+
+  // Left pane: All Activity + flattened agent tree
+  const leftInnerW = Math.max(10, leftW - 2);
+  const allRows: string[] = [];
+  const allSelected = state.selectedAgentId === null;
+  const allIcon = state.auditRunning
+    ? style.cyan(SPINNER[state.tick % SPINNER.length]!)
+    : style.accent('★');
+  const allLabel = ` ${allIcon} All Activity ${style.dim(`(${state.currentStage})`)}`;
+  allRows.push(allSelected ? style.selected(padRight(allLabel, leftInnerW)) : allLabel);
+
+  for (const { agent, depth } of flat) {
+    const indent = '  '.repeat(Math.min(depth, 3));
+    const icon = agentStatusIcon(agent.status, state.tick);
+    const shortName = agent.name.length > 22 ? `${agent.name.slice(0, 21)}…` : agent.name;
+    const turnBadge =
+      agent.turn > 0
+        ? style.dim(` t${agent.turn}${agent.maxTurns ? `/${agent.maxTurns}` : ''}`)
+        : '';
+    const findingBadge =
+      agent.findingsCount > 0 ? style.yellow(` ▲${agent.findingsCount}`) : '';
+    const rawLine = ` ${indent}${icon} ${shortName}${turnBadge}${findingBadge}`;
+    const isSel = state.selectedAgentId === agent.agentId;
+    allRows.push(isSel ? style.selected(padRight(rawLine, leftInnerW)) : rawLine);
+  }
+
+  const maxListScroll = Math.max(0, allRows.length - innerH);
+  const listScroll = Math.max(0, Math.min(state.agentListScroll, maxListScroll));
+  const leftBody = allRows.slice(listScroll, listScroll + innerH);
+  while (leftBody.length < innerH) {
+    leftBody.push('');
+  }
+  const leftTitle =
+    totalCount > 0 ? `Agents (${runningCount}/${totalCount})` : 'Audit Pipeline';
+  const leftBox = roundedBox(
+    leftTitle,
+    leftBody,
+    leftW,
+    state.focusedPane === 'agents' && state.overlay === null,
+    'Click / ↑↓ select · Tab pane',
+  );
+
+  // Right pane: unified timeline or selected subagent inspector
+  const rightInnerW = Math.max(16, rightW - 2);
+  let rightTitle: string;
+  let rightBody: string[];
+  const selectedAgent = state.selectedAgentId
+    ? state.agents.find((a) => a.agentId === state.selectedAgentId)
+    : undefined;
+
+  if (!selectedAgent) {
+    rightTitle = `Audit Timeline (${state.currentStage})`;
+    const allTranscript = buildTranscriptLines(state, rightInnerW);
+    const maxScroll = Math.max(0, allTranscript.length - innerH);
+    const scroll = Math.min(state.scrollOffset, maxScroll);
+    const endIdx = Math.max(0, allTranscript.length - scroll);
+    const startIdx = Math.max(0, endIdx - innerH);
+    rightBody = allTranscript.slice(startIdx, endIdx);
+  } else {
+    rightTitle = `${selectedAgent.name} [${selectedAgent.role}]`;
+    const endMs = selectedAgent.endedAtMs ?? Date.now();
+    const elapsedSec = Math.max(0, Math.floor((endMs - selectedAgent.startedAtMs) / 1000));
+    const statusLabel =
+      selectedAgent.status === 'running'
+        ? style.cyan('RUNNING')
+        : selectedAgent.status === 'completed'
+          ? style.green('DONE')
+          : selectedAgent.status === 'failed'
+            ? style.red('FAILED')
+            : style.yellow(selectedAgent.status.toUpperCase());
+    const turnStr = `${selectedAgent.turn}${selectedAgent.maxTurns ? `/${selectedAgent.maxTurns}` : ''}`;
+    const headerLines = [
+      ` ${agentStatusIcon(selectedAgent.status, state.tick)} ${statusLabel}  ${style.dim('model:')} ${style.cyan(selectedAgent.modelRef ?? 'spawning…')}  ${style.dim('turn:')} ${turnStr}  ${style.dim(`${elapsedSec}s`)}`,
+      ` ${style.dim('tokens:')} in=${selectedAgent.inputTokens} out=${selectedAgent.outputTokens} cache=${selectedAgent.cacheReadTokens}  ·  ${style.dim('tools:')} ${selectedAgent.toolCalls}  ·  ${style.dim('findings:')} ${selectedAgent.findingsCount}`,
+      ` ${style.dim('last:')} ${selectedAgent.lastTool ?? '-'}${selectedAgent.summary ? `  ·  ${selectedAgent.summary}` : ''}`,
+      style.border('─'.repeat(Math.max(4, rightInnerW))),
+    ];
+    const logH = Math.max(2, innerH - headerLines.length);
+    const logLines = formatAgentLogLines(selectedAgent.logs, rightInnerW);
+    const maxLogScroll = Math.max(0, logLines.length - logH);
+    const logScroll = Math.max(0, Math.min(state.detailScrollOffset, maxLogScroll));
+    const endIdx = Math.max(0, logLines.length - logScroll);
+    const startIdx = Math.max(0, endIdx - logH);
+    const visibleLogs = logLines.slice(startIdx, endIdx);
+    while (visibleLogs.length < logH) {
+      visibleLogs.push('');
+    }
+    rightBody = [...headerLines, ...visibleLogs];
+  }
+
+  while (rightBody.length < innerH) {
+    rightBody.push('');
+  }
+  const rightBox = roundedBox(
+    rightTitle,
+    rightBody.slice(0, innerH),
+    rightW,
+    state.focusedPane === 'detail' && state.overlay === null,
+    'Wheel / PgUp PgDn scroll · Ctrl+O findings',
+  );
+
+  const joined: string[] = [];
+  for (let i = 0; i < Math.max(leftBox.length, rightBox.length); i++) {
+    joined.push(`${leftBox[i] ?? ' '.repeat(leftW)}${rightBox[i] ?? ' '.repeat(rightW)}`);
+  }
+  return joined;
+}
+
+function formatAgentLines(agents: readonly TuiAgentItem[], tick: number): string[] {
+  if (agents.length === 0) {
+    return [style.muted('  No active agents. Run /audit <path> to start.')];
+  }
+  return flattenAgentTree(agents).map(
+    ({ agent: a, depth }) =>
+      `  ${'  '.repeat(Math.min(depth, 4))}${agentStatusIcon(a.status, tick)} ${a.name} ${style.dim(`[${a.role}]`)}${a.summary ? style.muted(` · ${a.summary.slice(0, 28)}`) : ''}`,
+  );
 }
 
 function stampOverlay(baseRows: string[], overlayBox: readonly string[], cols: number): string[] {
@@ -694,35 +948,56 @@ function stampOverlay(baseRows: string[], overlayBox: readonly string[], cols: n
 }
 
 export function renderFrame(state: TuiState, colsInput = 100, rowsInput = 28): string {
+  if (state.pausedView) {
+    state = {
+      ...state,
+      transcript: state.pausedView.transcript,
+      scrollOffset: state.pausedView.scrollOffset,
+      splitAgentView: false,
+    };
+  }
   const cols = Math.max(80, colsInput);
   const rows = Math.max(20, rowsInput);
 
   const dockLines = buildDockLines(state, cols);
-  const autocompleteLines = state.overlay ? [] : buildAutocompleteLines(state, cols);
+  const showAutocomplete =
+    !state.overlay && (!state.splitAgentView || state.focusedPane === 'composer');
+  const autocompleteLines = showAutocomplete ? buildAutocompleteLines(state, cols) : [];
+  const composerFocused =
+    state.overlay === null && (!state.splitAgentView || state.focusedPane === 'composer');
   const composerLines = roundedBox(
     '',
-    [` ${style.accent('❯')} ${state.composerText}${state.overlay ? '' : style.bold('█')}`],
+    [` ${style.accent('❯')} ${state.composerText}${composerFocused ? style.bold('█') : ''}`],
     cols,
-    state.overlay === null,
+    composerFocused,
   );
-  const statusLine = buildStatusLine(state, cols);
+  const statusLine = state.pausedView
+    ? padRight(' /resume 恢复 · /sessions 历史会话 · PgUp/PgDn 滚动 · Ctrl+D 退出', cols)
+    : buildStatusLine(state, cols);
 
   const chromeH =
     dockLines.length + autocompleteLines.length + composerLines.length + 1;
-  const transcriptH = Math.max(4, rows - chromeH);
 
-  const allTranscript = buildTranscriptLines(state, cols);
-  const maxScroll = Math.max(0, allTranscript.length - transcriptH);
-  const scroll = Math.min(state.scrollOffset, maxScroll);
-  const endIdx = Math.max(0, allTranscript.length - scroll);
-  const startIdx = Math.max(0, endIdx - transcriptH);
-  const visible = allTranscript.slice(startIdx, endIdx);
-  while (visible.length < transcriptH) {
-    visible.push('');
+  let mainRows: string[];
+  if (state.splitAgentView) {
+    const layout = computeSplitLayout(cols, rows, chromeH);
+    mainRows = buildSplitAgentRows(state, layout).map((l) => padRight(l, cols));
+  } else {
+    const transcriptH = Math.max(4, rows - chromeH);
+    const allTranscript = buildTranscriptLines(state, cols);
+    const maxScroll = Math.max(0, allTranscript.length - transcriptH);
+    const scroll = Math.min(state.scrollOffset, maxScroll);
+    const endIdx = Math.max(0, allTranscript.length - scroll);
+    const startIdx = Math.max(0, endIdx - transcriptH);
+    const visible = allTranscript.slice(startIdx, endIdx);
+    while (visible.length < transcriptH) {
+      visible.push('');
+    }
+    mainRows = visible.map((l) => padRight(l, cols));
   }
 
   let screen = [
-    ...visible.map((l) => padRight(l, cols)),
+    ...mainRows,
     ...dockLines,
     ...autocompleteLines,
     ...composerLines,
@@ -734,6 +1009,26 @@ export function renderFrame(state: TuiState, colsInput = 100, rowsInput = 28): s
     const maxOverlayH = Math.max(10, rows - 4);
     let box: string[];
     switch (state.overlay) {
+      case 'sessions': {
+        const visible = maxOverlayH - 3;
+        if (state.sessionLines) {
+          const start = Math.min(state.sessionOffset, Math.max(0, state.sessionLines.length - visible - 1));
+          box = roundedBox('历史会话 · 只读', state.sessionLines.slice(start, start + visible + 1),
+            overlayW, true, '最新事件在前 · ↑/↓ 滚动 · PgUp/PgDn 翻页 · Esc 返回列表');
+          break;
+        }
+        const sessions = matchingSessions(state);
+        const start = Math.max(0, state.sessionIndex - visible + 1);
+        const lines = [`  搜索  ${state.sessionSearch}█`];
+        if (!sessions.length) lines.push('  没有匹配的历史会话');
+        sessions.slice(start, start + visible).forEach((session, index) => {
+          lines.push(start + index === state.sessionIndex ? style.selected(` > ${session.label}`) : `   ${session.label}`);
+        });
+        const action = state.auditRunning || state.benchRunning ? 'Enter 预览' : 'Enter 恢复会话或查看日志';
+        box = roundedBox(`历史会话 (${sessions.length}) · 上次记录状态`, lines, overlayW, true,
+          `输入关键词 · ↑/↓ 选择 · ${action} · Esc 关闭`);
+        break;
+      }
       case 'models':
         box = renderModelHubOverlay(state, overlayW, maxOverlayH);
         break;

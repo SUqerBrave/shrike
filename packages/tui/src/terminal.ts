@@ -1,12 +1,13 @@
 import { ANSI, parseKeypress } from './ansi';
 import { TuiController } from './controller';
 import { renderFrame } from './renderer';
-import type { TuiTab } from './state';
+import type { TuiAutoAuditOptions, TuiTab } from './state';
 
 export interface LaunchTuiOptions {
   readonly configPath?: string;
   readonly initialTab?: TuiTab;
   readonly targetPath?: string;
+  readonly autoAudit?: TuiAutoAuditOptions;
 }
 
 export async function launchTui(opts: LaunchTuiOptions = {}): Promise<number> {
@@ -25,8 +26,21 @@ export async function launchTui(opts: LaunchTuiOptions = {}): Promise<number> {
     if (closed || !controller) return;
     const cols = process.stdout.columns || 100;
     const rows = process.stdout.rows || 28;
+    controller.setViewport(cols, rows);
     const frame = renderFrame(controller.state, cols, rows);
     process.stdout.write(`${ANSI.syncStart}${ANSI.home}${frame}${ANSI.clearToEnd}${ANSI.syncEnd}`);
+  };
+
+  const enterTerminal = () => {
+    process.stdout.write(`${ANSI.enterAlt}${ANSI.hideCursor}${ANSI.enableMouse}${ANSI.clearScreen}`);
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+  };
+
+  const leaveTerminal = () => {
+    process.stdin.pause();
+    if (process.stdin.isTTY) process.stdin.setRawMode(false);
+    process.stdout.write(`${ANSI.disableMouse}${ANSI.showCursor}${ANSI.exitAlt}`);
   };
 
   controller = new TuiController({
@@ -41,15 +55,7 @@ export async function launchTui(opts: LaunchTuiOptions = {}): Promise<number> {
     closed = true;
     if (timer) clearInterval(timer);
     controller?.dispose();
-    if (process.stdin.isTTY) {
-      try {
-        process.stdin.setRawMode(false);
-      } catch {
-        // ignore
-      }
-    }
-    process.stdin.pause();
-    process.stdout.write(`${ANSI.showCursor}${ANSI.exitAlt}`);
+    leaveTerminal();
   };
 
   return await new Promise<number>((resolvePromise) => {
@@ -58,11 +64,20 @@ export async function launchTui(opts: LaunchTuiOptions = {}): Promise<number> {
       process.stdout.off('resize', onResize);
       process.off('SIGINT', onSigint);
       process.off('SIGTERM', onSigint);
+      const exitCode =
+        code === 0 && opts.autoAudit && controller?.state.lastAuditExitCode !== undefined
+          ? controller.state.lastAuditExitCode
+          : code;
       cleanup();
-      resolvePromise(code);
+      resolvePromise(exitCode);
     };
 
-    const onResize = () => draw();
+    const onResize = () => {
+      if (controller) {
+        controller.setViewport(process.stdout.columns || 100, process.stdout.rows || 28);
+      }
+      draw();
+    };
     const onSigint = () => finish(0);
 
     const onData = (chunk: Buffer) => {
@@ -79,9 +94,7 @@ export async function launchTui(opts: LaunchTuiOptions = {}): Promise<number> {
       })();
     };
 
-    process.stdout.write(`${ANSI.enterAlt}${ANSI.hideCursor}${ANSI.clearScreen}`);
-    process.stdin.setRawMode(true);
-    process.stdin.resume();
+    enterTerminal();
     process.stdin.on('data', onData);
     process.stdout.on('resize', onResize);
     process.on('SIGINT', onSigint);
@@ -94,5 +107,9 @@ export async function launchTui(opts: LaunchTuiOptions = {}): Promise<number> {
     }, 250);
 
     draw();
+
+    if (opts.autoAudit && controller) {
+      void controller.startAudit(opts.autoAudit.targetPath, opts.autoAudit);
+    }
   });
 }

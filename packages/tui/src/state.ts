@@ -1,10 +1,58 @@
 import type { AgentStatus } from '@shrike/core';
 import type { ProviderDiscoveryResult } from '@shrike/router';
-import type { Finding, ModelRole, PolicyZone, Precondition, ShrikeConfig } from '@shrike/schema';
+import type {
+  Finding,
+  FindingSeverity,
+  ModelRole,
+  PolicyZone,
+  Precondition,
+  ShrikeConfig,
+} from '@shrike/schema';
 
 export type TuiTab = 'audit' | 'models' | 'findings' | 'bench' | 'doctor';
-export type OverlayKind = 'models' | 'findings' | 'bench' | 'agents' | 'login' | 'logout';
-export type ModelHubTab = 'roles' | 'providers' | 'presets';
+export type OverlayKind = 'models' | 'findings' | 'bench' | 'agents' | 'login' | 'logout' | 'sessions';
+export interface SessionEntry {
+  id: string;
+  kind: 'run' | 'view';
+  dir: string;
+  label: string;
+  updated: number;
+}
+export type ModelHubTab = 'roles' | 'providers' | 'presets' | 'requests';
+
+export interface ModelRequestStats {
+  responses: number;
+  forbidden: number;
+  limited: number;
+  retries: number;
+  remainingRequests?: number;
+  requestLimit?: number;
+}
+export type TuiFocusedPane = 'agents' | 'detail' | 'composer';
+
+export interface TuiAgentLogEntry {
+  ts: string;
+  kind: 'turn' | 'text' | 'tool_call' | 'tool_ok' | 'tool_err' | 'finding' | 'status';
+  text: string;
+}
+
+export interface TuiAutoAuditOptions {
+  targetPath: string;
+  liveTargetUrl?: string;
+  runsDir?: string;
+  runId?: string;
+  briefPath?: string;
+  entryFilter?: string;
+  scopeMode?: 'auto' | 'diff' | 'full';
+  diffBase?: string;
+  mode?: 'quick' | 'standard' | 'deep';
+  verifyMode?: 'auto' | 'dynamic' | 'static-only';
+  maxBudgetUsd?: number;
+  failOn?: FindingSeverity;
+  formats?: Array<'md' | 'json' | 'sarif'>;
+  enablePatch?: boolean;
+  forceDeep?: boolean;
+}
 
 export interface LoginWizardState {
   step: 'select_provider' | 'select_endpoint' | 'input_custom_url' | 'input_key' | 'validating';
@@ -30,6 +78,18 @@ export interface TuiAgentItem {
   role: ModelRole;
   status: AgentStatus;
   summary?: string;
+  modelRef?: string;
+  turn: number;
+  maxTurns?: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  toolCalls: number;
+  findingsCount: number;
+  startedAtMs: number;
+  endedAtMs?: number;
+  lastTool?: string;
+  logs: TuiAgentLogEntry[];
 }
 
 export type TranscriptBlockKind = 'user' | 'assistant' | 'tool' | 'finding' | 'system' | 'error';
@@ -84,12 +144,21 @@ export interface TuiState {
 
   // Floating overlay (null = composer/transcript view)
   overlay: OverlayKind | null;
+  sessions: SessionEntry[];
+  sessionSearch: string;
+  sessionIndex: number;
+  sessionLines?: string[];
+  sessionOffset: number;
+  sessionDir: string;
+  pausedView?: { id: string; transcript: TranscriptBlock[]; scrollOffset: number; draft: string };
 
   // Config & Model Hub (Ctrl+P / /models)
   configPath: string;
   config: ShrikeConfig;
   configDirty: boolean;
   modelHubTab: ModelHubTab;
+  requestStats: Map<string, ModelRequestStats>;
+  requestOffset: number;
   selectedRoleIdx: number;
   modelPickerOpen: boolean;
   modelSearchQuery: string;
@@ -109,11 +178,22 @@ export interface TuiState {
   currentRunId?: string;
   currentStage: string;
   targetPath: string;
+  runsDir?: string;
+  lastAuditExitCode?: number;
   auditMode: 'quick' | 'standard' | 'deep';
   forceDeep: boolean;
+  splitAgentView: boolean;
+  focusedPane: TuiFocusedPane;
+  selectedAgentId: string | null;
+  agentListScroll: number;
+  detailScrollOffset: number;
+  viewportCols: number;
+  viewportRows: number;
   agents: TuiAgentItem[];
   findings: Finding[];
   selectedFindingIdx: number;
+  findingScroll: number;
+  findingsError?: string;
   preconditions: Precondition[];
   selectedPreconditionIdx: number;
   patchDiffPreview: string;

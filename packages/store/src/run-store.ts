@@ -47,15 +47,19 @@ export class RunStore {
   readonly dbPath: string;
   readonly db: Database;
 
-  constructor(runsRoot: string, runId: string) {
+  constructor(runsRoot: string, runId: string, options?: { readonly: boolean }) {
     this.runDir = resolve(runsRoot, runId);
     this.stateDir = join(this.runDir, 'state');
+    this.dbPath = join(this.stateDir, 'sessions.db');
+    if (options?.readonly) {
+      this.db = new Database(this.dbPath, { readonly: true });
+      return;
+    }
     mkdirSync(this.stateDir, { recursive: true });
     mkdirSync(join(this.runDir, 'static'), { recursive: true });
     mkdirSync(join(this.runDir, 'findings'), { recursive: true });
     mkdirSync(join(this.runDir, 'verifications'), { recursive: true });
     mkdirSync(join(this.runDir, 'patches'), { recursive: true });
-    this.dbPath = join(this.stateDir, 'sessions.db');
     this.db = new Database(this.dbPath);
     this.initSchema();
   }
@@ -446,7 +450,11 @@ export class RunStore {
   }
 
   listEvents(): Array<Record<string, unknown>> {
-    const eventsPath = join(this.stateDir, 'events.jsonl');
+    return RunStore.readEvents(this.runDir);
+  }
+
+  static readEvents(runDir: string): Array<Record<string, unknown>> {
+    const eventsPath = join(runDir, 'state', 'events.jsonl');
     if (!existsSync(eventsPath)) return [];
     const lines = readFileSync(eventsPath, 'utf8')
       .split(/\r?\n/)

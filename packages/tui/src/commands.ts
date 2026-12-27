@@ -5,14 +5,18 @@ export interface SlashCommandDef {
 }
 
 export const SLASH_COMMANDS: readonly SlashCommandDef[] = [
-  { name: '/audit', args: '[path] [--deep]', description: '启动白盒代码审计（--deep 强制全量直入 auditor_deep）' },
+  { name: '/audit', args: '[path] [--verify auto|dynamic|static-only] [--deep]', description: '启动白盒代码审计（--deep 强制全量直入 auditor_deep）' },
   { name: '/login', args: '[provider]', description: '登录或切换 LLM 订阅 / API Provider（凭据仅存 ~/.shrike/auth.db）' },
   { name: '/logout', args: '[provider]', description: '注销已保存的 Provider 凭据' },
+  { name: '/requests', description: '查看本次运行的并发、重试、HTTP 错误和剩余请求额度' },
+  { name: '/pause', description: '保存并暂停会话视图（Ctrl+Z），后台任务继续运行' },
+  { name: '/resume', args: '[ID]', description: '恢复会话视图或选择历史记录' },
+  { name: '/sessions', args: '[搜索词]', description: '浏览已保存的会话与运行日志' },
   { name: '/models', description: '打开 Model Hub 悬浮窗（7 角色 / Provider / 预设，快捷键 Ctrl+P）' },
   { name: '/discover', description: '实时从各 Provider /models 接口拉取真实可用模型列表' },
   { name: '/findings', description: '打开缺陷与前置条件确认窗（快捷键 Ctrl+O）' },
   { name: '/bench', args: '[run]', description: '打开评测中心或实跑 golden-appsec 基线（快捷键 Ctrl+B）' },
-  { name: '/agents', description: '打开实时 Agent 拓扑图（快捷键 Ctrl+G）' },
+  { name: '/agents', description: '切换实时子 Agent 分屏拓扑与详情检查器（快捷键 Ctrl+G）' },
   { name: '/doctor', description: '在消息流中输出环境、Rust 引擎与 PolicyZone 体检报告' },
   { name: '/brief', args: '[path]', description: '生成离线静态测绘 AuditBrief 摘要' },
   { name: '/preset', args: '<name>', description: '一键切换预设（hybrid-byos | direct-api | max-quality | budget-saver）' },

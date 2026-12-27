@@ -1,6 +1,7 @@
-import { runAuditPipeline } from '@shrike/core';
+import { ShrikeEventBus, runAuditPipeline, type ShrikeEvent } from '@shrike/core';
 import { ModelRouter, loadConfig } from '@shrike/router';
 import type { FindingSeverity } from '@shrike/schema';
+import { launchTui } from '@shrike/tui';
 
 function getFlagValue(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -33,7 +34,7 @@ export async function runAuditCommand(args: string[]): Promise<number> {
 
   if (!targetPath) {
     console.error(
-      'Usage: shrike audit -t <target-path> [--brief <file>] [--entry <spec>] [--scope auto|diff|full] [--diff-base <ref>] [--mode quick|standard|deep] [--verify auto|dynamic|static-only] [--max-budget <usd>] [-n] [--fail-on high|medium] [--format md,json,sarif] [--config <path>] [--runs-dir <dir>] [--run-id <id>]',
+      'Usage: shrike audit -t <target-path> [--brief <file>] [--entry <spec>] [--scope auto|diff|full] [--diff-base <ref>] [--mode quick|standard|deep] [--verify auto|dynamic|static-only] [--max-budget <usd>] [--no-tui] [-n] [--fail-on high|medium] [--format md,json,sarif] [--config <path>] [--runs-dir <dir>] [--run-id <id>]',
     );
     return 1;
   }
@@ -48,6 +49,7 @@ export async function runAuditCommand(args: string[]): Promise<number> {
   const maxBudgetRaw = getFlagValue(args, '--max-budget');
   const maxBudgetUsd = maxBudgetRaw ? Number(maxBudgetRaw) : undefined;
   const nonInteractive = args.includes('-n') || args.includes('--non-interactive');
+  const noTui = args.includes('--no-tui');
   const enablePatch = args.includes('--patch');
   const forceDeep = args.includes('--force-deep');
   const failOn = (getFlagValue(args, '--fail-on') ?? 'high') as FindingSeverity;
@@ -64,8 +66,79 @@ export async function runAuditCommand(args: string[]): Promise<number> {
   }
 
   try {
+    if (!nonInteractive && !noTui && process.stdin.isTTY && process.stdout.isTTY) {
+      if (configPath) {
+        loadConfig(configPath);
+      }
+      return await launchTui({
+        configPath,
+        targetPath,
+        autoAudit: {
+          targetPath,
+          liveTargetUrl,
+          runsDir,
+          runId,
+          briefPath,
+          entryFilter,
+          scopeMode,
+          diffBase,
+          mode,
+          verifyMode,
+          maxBudgetUsd,
+          failOn,
+          formats,
+          enablePatch,
+          forceDeep,
+        },
+      });
+    }
+
     const { config } = loadConfig(configPath);
     const router = new ModelRouter(config);
+    const eventBus = new ShrikeEventBus({ runId: runId ?? 'cli' });
+    eventBus.subscribe((ev: ShrikeEvent) => {
+      const ts = ev.timestamp.slice(11, 19);
+      switch (ev.type) {
+        case 'run:started':
+          console.error(`[${ts}] start ${ev.runId} target=${ev.targetPath} mode=${ev.mode}/${ev.verifyMode}`);
+          break;
+        case 'stage:changed':
+          console.error(`[${ts}] [${ev.stage}] ${ev.detail}`);
+          break;
+        case 'routing:classified':
+          console.error(`[${ts}] route ${ev.unitId} (${ev.entry}) -> ${ev.tier}`);
+          break;
+        case 'routing:escalated':
+          console.error(`[${ts}] escalate ${ev.unitId} -> auditor_deep: ${ev.reason}`);
+          break;
+        case 'agent:registered':
+          console.error(`[${ts}] agent+ ${ev.agentId} [${ev.role}]`);
+          break;
+        case 'agent:turn':
+          console.error(`[${ts}] turn ${ev.agentId} ${ev.turn}/${ev.maxTurns} (${ev.providerId}/${ev.modelId})`);
+          break;
+        case 'tool:call':
+          console.error(`[${ts}] tool ${ev.agentId} -> ${ev.toolName}(${ev.argsSummary ?? ''})`);
+          break;
+        case 'finding:saved':
+          console.error(`[${ts}] finding [${ev.severity.toUpperCase()}] ${ev.findingId} ${ev.title} (${ev.state})`);
+          break;
+        case 'agent:status':
+          if (ev.status === 'completed' || ev.status === 'failed' || ev.status === 'stopped') {
+            console.error(`[${ts}] agent ${ev.agentId} -> ${ev.status}${ev.summary ? ` (${ev.summary})` : ''}`);
+          }
+          break;
+        case 'run:completed':
+          console.error(`[${ts}] completed units=${ev.unitsAudited} active_findings=${ev.activeFindings}`);
+          break;
+        case 'run:failed':
+          console.error(`[${ts}] failed: ${ev.error}`);
+          break;
+        default:
+          break;
+      }
+    });
+
     const result = await runAuditPipeline({
       targetPath,
       config,
@@ -85,6 +158,7 @@ export async function runAuditCommand(args: string[]): Promise<number> {
       liveTargetUrl,
       enablePatch,
       forceDeep,
+      eventBus,
     });
 
     const active = result.findings.filter((f) => f.state !== 'RuledOut');

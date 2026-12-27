@@ -27,7 +27,7 @@ Usage:
   shrike doctor [--json]
   shrike router test [--config <path>] [--role <name>] [--live] [--json]
   shrike brief <target-path> [--out <file>] [--config <path>] [--offline]
-  shrike audit -t <target-path> [-t <live-url>] [--brief <file>] [--entry <spec>] [--scope auto|diff|full] [--mode quick|standard|deep] [--force-deep] [--verify auto|dynamic|static-only] [--patch] [-n] [--fail-on high|medium] [--format md,json,sarif]
+  shrike audit -t <target-path> [-t <live-url>] [--brief <file>] [--entry <spec>] [--scope auto|diff|full] [--mode quick|standard|deep] [--force-deep] [--verify auto|dynamic|static-only] [--patch] [--no-tui] [-n] [--fail-on high|medium] [--format md,json,sarif]
   shrike bench list|run|import|compare [options]
   shrike confirm <run-id> [--runs-dir <dir>] [--set <id>=protected|unprotected[:evidence]]
   shrike resume [run-id] [--runs-dir <dir>] [--verify auto|dynamic|static-only] [--patch]

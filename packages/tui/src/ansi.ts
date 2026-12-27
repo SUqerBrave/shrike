@@ -21,6 +21,8 @@ export const ANSI = {
   syncEnd: '\x1b[?2026l',
   enterAlt: '\x1b[?1049h',
   exitAlt: '\x1b[?1049l',
+  enableMouse: '\x1b[?1000h\x1b[?1006h',
+  disableMouse: '\x1b[?1006l\x1b[?1000l',
   hideCursor: '\x1b[?25l',
   showCursor: '\x1b[?25h',
   home: '\x1b[H',
@@ -155,6 +157,13 @@ export function wrapText(input: string, maxWidth: number): string[] {
   return result.length > 0 ? result : [''];
 }
 
+export interface MouseEventPayload {
+  readonly button: 'left' | 'right' | 'middle' | 'wheel_up' | 'wheel_down' | 'other';
+  readonly col: number; // 1-indexed
+  readonly row: number; // 1-indexed
+  readonly release: boolean;
+}
+
 export interface KeypressEvent {
   readonly name:
     | 'up'
@@ -174,8 +183,11 @@ export interface KeypressEvent {
     | 'ctrl-b'
     | 'ctrl-g'
     | 'ctrl-l'
+    | 'ctrl-z'
+    | 'mouse'
     | 'char';
   readonly char?: string;
+  readonly mouse?: MouseEventPayload;
   readonly raw: string;
 }
 
@@ -204,6 +216,9 @@ export function parseKeypress(buf: Buffer | string): KeypressEvent[] {
     } else if (ch === '\x07') {
       events.push({ name: 'ctrl-g', raw: '\x07' });
       i += 1;
+    } else if (ch === '\x1a') {
+      events.push({ name: 'ctrl-z', raw: ch });
+      i += 1;
     } else if (ch === '\x0c') {
       events.push({ name: 'ctrl-l', raw: '\x0c' });
       i += 1;
@@ -217,6 +232,27 @@ export function parseKeypress(buf: Buffer | string): KeypressEvent[] {
       events.push({ name: 'backspace', raw: ch });
       i += 1;
     } else if (ch === '\x1b') {
+      const rest = raw.slice(i);
+      const sgrMouse = rest.match(/^\x1b\[<(\d+);(\d+);(\d+)([Mm])/);
+      if (sgrMouse) {
+        const code = Number(sgrMouse[1]);
+        const col = Number(sgrMouse[2]);
+        const row = Number(sgrMouse[3]);
+        const release = sgrMouse[4] === 'm';
+        let button: MouseEventPayload['button'] = 'other';
+        if (code === 64) button = 'wheel_up';
+        else if (code === 65) button = 'wheel_down';
+        else if ((code & 32) === 0 && (code & 3) === 0) button = 'left';
+        else if ((code & 3) === 1) button = 'middle';
+        else if ((code & 3) === 2) button = 'right';
+        events.push({
+          name: 'mouse',
+          mouse: { button, col, row, release },
+          raw: sgrMouse[0],
+        });
+        i += sgrMouse[0].length;
+        continue;
+      }
       const seq4 = raw.slice(i, i + 4);
       const seq3 = raw.slice(i, i + 3);
       if (seq4 === '\x1b[5~') {
