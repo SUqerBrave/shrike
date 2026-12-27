@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, extname, join, relative, resolve } from 'node:path';
 import { ToolBus } from '@shrike/mcp-server';
@@ -189,7 +190,7 @@ export function synthesizeFallbackAuditUnits(
     } else if (parts.length >= 2) {
       key = parts[0]!;
     } else {
-      key = 'root';
+      key = '.';
     }
     const list = groups.get(key) ?? [];
     list.push(relFile);
@@ -265,7 +266,9 @@ export function synthesizeFallbackAuditUnits(
       ...new Set(relatedSignalHints),
     ];
 
-    const unitId = `module-${groupKey.replace(/[^a-zA-Z0-9]+/g, '-').toLowerCase()}`;
+    const slug = groupKey === '.' ? 'root' : groupKey.replace(/[^a-zA-Z0-9]+/g, '-').toLowerCase();
+    const suffix = createHash('sha256').update(groupKey).digest('hex').slice(0, 12);
+    const unitId = `module-${slug}-${suffix}`;
     units.push({
       unitId,
       title: `Module audit: ${groupKey} (${sortedFiles.length} source files)`,
@@ -462,14 +465,14 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
       );
       if (fallbackUnits.length > 0) {
         selectedUnits = fallbackUnits;
-        if (effectiveUnits.length === 0) {
-          effectiveUnits = fallbackUnits;
-        }
+        const byId = new Map(baseline.units.map((unit) => [unit.unitId, unit]));
+        for (const unit of fallbackUnits) byId.set(unit.unitId, unit);
+        effectiveUnits = [...byId.values()];
         eventBus.emit({
           runId,
           type: 'stage:changed',
           stage: 'static',
-          detail: `No tree-sitter routes indexed; synthesized ${fallbackUnits.length} module exploration unit(s) (${fallbackUnits.map((u) => u.unitId).join(', ')})`,
+          detail: `No indexed routes matched the audit scope; synthesized ${fallbackUnits.length} module exploration unit(s) (${fallbackUnits.map((u) => u.unitId).join(', ')})`,
         });
       }
     }
@@ -800,7 +803,7 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
           targetUrl: opts.liveTargetUrl,
           repoRoot: absTarget,
           preferredStrategy: opts.config.sandbox.preferredDynamicStrategy,
-          dockerAvailable: Bun.which('docker') !== null,
+          dockerAvailable: Boolean(opts.targetBootRunner) || Bun.which('docker') !== null,
         });
         let effectiveMode = selectedMode;
         let effectiveTargetUrl = opts.liveTargetUrl;

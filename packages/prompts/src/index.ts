@@ -86,7 +86,7 @@ export function renderAuditorSystemPrompt(opts: {
 
 # Execution Discipline（高效收敛）
 1. **第 1 轮**：批量并行调用 \`read_file\` 读取调用链涉及的核心文件（避免逐个串行读文件或重复 \`rg_search\`）。
-2. **第 2–3 轮**：调用 \`submit_finding\`（\`symbol\` 填写精确的裸标识符，如 \`show_jobs\`，不要附带中文括号说明）与 \`record_coverage\` 闭环本单元全部风险面。
+2. **边发现边提交（Incremental Submission）**：每确认一个高/中危漏洞，当轮立即调用 \`submit_finding\`（\`symbol\` 填写精确的裸标识符，如 \`show_jobs\`，不要附带中文括号说明）落盘，严禁攒到最后读完全部文件才统一提交，避免超时导致前功尽弃；同步调用 \`record_coverage\` 闭环已核查风险面。
 3. **立即收束**：一旦完成本单元的发现提交与覆盖率登记（或确认无高/中危缺陷并已 \`record_coverage\`），**立即停止调用工具**，直接输出 2–3 句总结结束本任务，不要继续无目的搜索无关文件。
 
 ${skillBlocks}

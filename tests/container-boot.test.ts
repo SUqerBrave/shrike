@@ -1,10 +1,23 @@
+import { execFileSync } from 'node:child_process';
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { resolveOpengrepRules } from '../packages/static-engine/src';
 import { loadBenchmarkSuite } from '../packages/bench/src';
-import { classifyAuditUnitTier } from '../packages/core/src';
+import {
+  classifyAuditUnitTier,
+  runAuditPipeline,
+  synthesizeFallbackAuditUnits,
+} from '../packages/core/src';
 import { ToolBus, buildNormalizedRaceRequest } from '../packages/mcp-server/src';
+import {
+  ModelRouter,
+  loadConfig,
+  type AgentRuntime,
+  type AgentSession,
+  type SessionSpec,
+} from '../packages/router/src';
 import {
   detectProjectRuntime,
   detectTargetBootManifest,
@@ -291,4 +304,294 @@ describe('E2E optimization regressions', () => {
       }
     }
   });
+});
+
+describe('Multi-language fallback AuditUnits & resilient Stage 3.5 verification', () => {
+  function makeRustWorkspace(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'shrike-rust-fallback-'));
+    mkdirSync(join(dir, 'crates/server/src'), { recursive: true });
+    mkdirSync(join(dir, 'crates/server/tests'), { recursive: true });
+    mkdirSync(join(dir, 'crates/webui-server/src'), { recursive: true });
+    mkdirSync(join(dir, 'crates/common/src'), { recursive: true });
+
+    writeFileSync(
+      join(dir, 'Dockerfile'),
+      'FROM nonexistent-shrike-test-image:0.0.0\nRUN exit 1\n',
+    );
+    writeFileSync(
+      join(dir, 'crates/server/src/main.rs'),
+      'fn main() {\n    println!("server");\n}\n',
+    );
+    writeFileSync(
+      join(dir, 'crates/server/src/auth.rs'),
+      'pub fn check_token(tok: &str) -> bool { !tok.is_empty() }\n',
+    );
+    writeFileSync(
+      join(dir, 'crates/server/tests/ignored.rs'),
+      '#[test]\nfn ignored() {}\n',
+    );
+    writeFileSync(
+      join(dir, 'crates/webui-server/src/routes.rs'),
+      'pub fn handle_admin() {}\n',
+    );
+    writeFileSync(
+      join(dir, 'crates/common/src/lib.rs'),
+      'pub fn helper() -> i32 { 42 }\n',
+    );
+    return dir;
+  }
+
+  test('synthesizeFallbackAuditUnits builds Rust module units, excludes tests, and routes server modules to deep', () => {
+    const repo = makeRustWorkspace();
+    try {
+      const files = [
+        'crates/server/src/main.rs',
+        'crates/server/src/auth.rs',
+        'crates/server/tests/ignored.rs',
+        'crates/webui-server/src/routes.rs',
+        'crates/common/src/lib.rs',
+        'README.md',
+      ];
+      const units = synthesizeFallbackAuditUnits(repo, files, []);
+      expect(units.map((u) => u.unitId)).toEqual([
+        expect.stringMatching(/^module-crates-server-[a-f0-9]{12}$/),
+        expect.stringMatching(/^module-crates-webui-server-[a-f0-9]{12}$/),
+        expect.stringMatching(/^module-crates-common-[a-f0-9]{12}$/),
+      ]);
+
+      const server = units[0]!;
+      expect(server.language).toBe('rust');
+      expect(server.entry.file).toBe('crates/server/src/main.rs');
+      expect(server.entry.snippet).toContain('println!("server")');
+      expect(server.callees.map((c) => c.file)).toEqual(['crates/server/src/auth.rs']);
+      expect(server.callees.some((c) => c.file.includes('/tests/'))).toBe(false);
+
+      expect(classifyAuditUnitTier(units[0]!, []).tier).toBe('deep');
+      expect(classifyAuditUnitTier(units[1]!, []).tier).toBe('deep');
+      expect(classifyAuditUnitTier(units[2]!, []).tier).toBe('triage');
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test('module IDs are stable across scopes and distinguish normalized names', () => {
+    const files = ['crates/foo.bar/main.rs', 'crates/foo_bar/main.rs', 'crates/foo-bar/main.rs'];
+    const units = synthesizeFallbackAuditUnits(import.meta.dir, files, []);
+    expect(new Set(units.map((unit) => unit.unitId)).size).toBe(3);
+    for (const unit of units) {
+      expect(synthesizeFallbackAuditUnits(import.meta.dir, [unit.entry.file], [])[0]?.unitId).toBe(unit.unitId);
+    }
+  });
+
+  async function runFallbackCase(withFinding: boolean, diff = false) {
+    const repo = makeRustWorkspace();
+    const runsDir = mkdtempSync(join(tmpdir(), 'shrike-rust-runs-'));
+    const cfgPath = resolve(import.meta.dir, '../config.example.yml');
+    const { config } = loadConfig(cfgPath);
+
+    try {
+      config.staticEngine.scanners = { opengrep: false, astGrep: false, gitleaks: false, trivyFs: false };
+      let diffBase: string | undefined;
+      let lookup = '';
+      if (diff) {
+        const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+        writeFileSync(join(repo, 'routes.ts'), "router.get('/ping', (_req, res) => { res.json({ok:true}); });");
+        git('init', '-q');
+        git('add', '.');
+        diffBase = git('write-tree');
+        writeFileSync(join(repo, 'crates/server/src/main.rs'), 'fn main() {}');
+      }
+      let bootAttempts = 0;
+      let verifierMode: string | undefined;
+      let submitted = false;
+      const findingRt: AgentRuntime = {
+        kind: 'openai_compat',
+        async healthCheck() {
+          return { ok: true, latencyMs: 1 };
+        },
+        async spawnSession(spec: SessionSpec): Promise<AgentSession> {
+          let turn = 0;
+          return {
+            sessionId: `m2-${spec.agentId}`,
+            providerId: 'mock',
+            modelId: spec.modelId,
+            policyZone: spec.policyZone,
+            async *send(input) {
+              turn += 1;
+              if (diff && input.role === 'tool_result') lookup = input.content;
+              if (diff && turn === 1) {
+                yield {
+                  type: 'tool_call',
+                  payload: {
+                    id: 'lookup', name: 'get_call_chain', argumentsRaw: '{}',
+                    parsedArguments: { entrySpec: '' },
+                  },
+                  timestampMs: Date.now(),
+                };
+              } else if (
+                withFinding && spec.role === 'auditor_deep' &&
+                spec.agentId.startsWith('module-crates-server') && !submitted && turn === 1
+              ) {
+                submitted = true;
+                yield {
+                  type: 'tool_call',
+                  payload: {
+                    id: 'f1',
+                    name: 'submit_finding',
+                    argumentsRaw: '{}',
+                    parsedArguments: {
+                      title: 'Empty token check bypass',
+                      severity: 'high',
+                      category: 'authnz',
+                      callChain: [
+                        {
+                          file: 'crates/server/src/auth.rs',
+                          startLine: 1,
+                          endLine: 1,
+                          symbol: 'check_token',
+                          role: 'entry',
+                          snippet: 'pub fn check_token(tok: &str) -> bool { !tok.is_empty() }',
+                        },
+                      ],
+                      rootCause: 'check_token accepts any non-empty string without signature validation.',
+                      counterevidenceChecked: 'No upstream middleware found in crates/server/src/main.rs.',
+                      preconditionsToVerify: [],
+                      businessImpact: 'Unauthenticated callers can bypass server auth checks.',
+                      remediationAdvice: 'Validate signed token and expiration.',
+                      confidence: 'high',
+                    },
+                  },
+                  timestampMs: Date.now(),
+                };
+              } else if (spec.role === 'poc_verifier' && input.role === 'user') {
+                const ticket = JSON.parse(input.content.slice(input.content.indexOf('{')));
+                verifierMode = ticket.verificationMode;
+                yield {
+                  type: 'tool_call',
+                  payload: {
+                    id: 'v1',
+                    name: 'submit_verification_result',
+                    argumentsRaw: '{}',
+                    parsedArguments: {
+                      ticketId: ticket.ticketId,
+                      findingId: ticket.findingId,
+                      outcome: 'env_blocked',
+                      modeUsed: 'harness_test',
+                      exchangeIds: [],
+                      summaryForFrontier: 'Container build failed; deferred to static confirmation.',
+                    },
+                  },
+                  timestampMs: Date.now(),
+                };
+              } else {
+                yield {
+                  type: 'tool_call',
+                  payload: {
+                    id: `done-${turn}`,
+                    name: 'agent_finish',
+                    argumentsRaw: '{}',
+                    parsedArguments: { summary: 'done' },
+                  },
+                  timestampMs: Date.now(),
+                };
+              }
+              yield {
+                type: 'done',
+                payload: { finishReason: 'tool_calls', text: '' },
+                timestampMs: Date.now(),
+              };
+            },
+            async cancel() {},
+            async close() {},
+          };
+        },
+      };
+      const router = new ModelRouter(config, {
+        openai_compat: findingRt,
+        'direct_api:openai': findingRt,
+        'direct_api:anthropic': findingRt,
+        harness_acp: findingRt,
+        harness_jsonrpc: findingRt,
+      });
+      const runId = withFinding ? 'fallback-boot-err' : 'fallback-zero';
+
+      const result = await runAuditPipeline({
+        targetPath: repo,
+        config,
+        router,
+        runsDir,
+        runId,
+        mode: 'quick',
+        scopeMode: diff ? 'diff' : 'full',
+        diffBase,
+        verifyMode: 'auto',
+        targetBootRunner: async () => {
+          bootAttempts += 1;
+          throw new Error('docker compose up failed (exit 1)\nfailed to solve: exit code: 101');
+        },
+        sandboxFactory: async () => ({
+          id: 'mock-sb',
+          kind: 'local_harness',
+          async exec() {
+            return { exitCode: 0, stdout: '', stderr: '', timedOut: false };
+          },
+          async getProxyEndpoint() {
+            return null;
+          },
+          async teardown() {},
+        }),
+      });
+
+      expect(result.meta.status).toBe('completed');
+      expect(result.unitsAudited).toBe(diff ? 1 : 3);
+      expect(existsSync(result.reportPaths.md!)).toBe(true);
+      expect(existsSync(result.reportPaths.json!)).toBe(true);
+      return { result, bootAttempts, verifierMode, lookup };
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(runsDir, { recursive: true, force: true });
+    }
+  }
+
+  test('diff workers can look up synthetic modules alongside indexed routes', async () => {
+    const { lookup } = await runFallbackCase(false, true);
+    expect(lookup).toContain('routes.ts');
+    expect(lookup).toContain('module-crates-server-');
+  });
+
+  test('zero findings skip target boot', async () => {
+    const { result, bootAttempts, verifierMode } = await runFallbackCase(false);
+    expect(result.findings).toHaveLength(0);
+    expect(bootAttempts).toBe(0);
+    expect(verifierMode).toBeUndefined();
+  });
+
+  test('failed injected boot falls back to a harness_test ticket', async () => {
+    const { result, bootAttempts, verifierMode } = await runFallbackCase(true);
+    expect(bootAttempts).toBe(1);
+    expect(verifierMode).toBe('harness_test');
+    expect(result.findings[0]?.verificationSummary).toContain('env_blocked');
+  });
+});
+
+test('Opengrep prefers explicit rules, then usable user and system directories', () => {
+  const root = mkdtempSync(join(tmpdir(), 'shrike-rules-'));
+  const user = join(root, 'user');
+  const system = join(root, 'system');
+  const rules = 'rules:\n  - id: example\n    pattern: foo()\n    languages: [python]\n    message: example\n    severity: INFO\n';
+  try {
+    mkdirSync(user);
+    mkdirSync(system);
+    expect(resolveOpengrepRules('', user, system)).toBe('auto');
+    writeFileSync(join(system, 'rules.yml'), rules);
+    writeFileSync(join(user, 'broken.yaml'), 'rules: [');
+    writeFileSync(join(user, 'empty.yml'), 'rules: []');
+    expect(resolveOpengrepRules('', user, system)).toBe(system);
+    mkdirSync(join(user, 'python'));
+    writeFileSync(join(user, 'python', 'rules.yaml'), rules);
+    expect(resolveOpengrepRules('', user, system)).toBe(user);
+    expect(resolveOpengrepRules('custom', user, system)).toBe('custom');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

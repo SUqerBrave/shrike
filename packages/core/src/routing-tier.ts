@@ -11,6 +11,7 @@ const HIGH_RISK_HINTS = new Set([
   'potential_unlocked_write',
   'shared_state_sibling_writers',
   'missing_or_unlinked_middleware',
+  'fallback_server_surface',
 ]);
 
 const SENSITIVE_SURFACE_RE =

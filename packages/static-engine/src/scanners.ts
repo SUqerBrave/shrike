@@ -1,5 +1,6 @@
-import { existsSync } from 'node:fs';
-import { relative, resolve } from 'node:path';
+import { readdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, relative, resolve } from 'node:path';
 import type { DependencyVulnerability, StaticSignal } from '@shrike/schema';
 
 export interface ScannerAvailability {
@@ -234,6 +235,33 @@ export function parseGitleaksJson(raw: string, targetPath: string): StaticSignal
   }));
 }
 
+function hasOpengrepRules(dir: string): boolean {
+  try {
+    return readdirSync(dir, { withFileTypes: true }).some((entry) => {
+      if (entry.name.startsWith('.')) return false;
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) return hasOpengrepRules(path);
+      if (!entry.isFile() || !/\.ya?ml$/i.test(entry.name)) return false;
+      try {
+        const config = Bun.YAML.parse(readFileSync(path, 'utf8')) as { rules?: unknown };
+        return Array.isArray(config?.rules) && config.rules.some((rule) => typeof rule?.id === 'string');
+      } catch {
+        return false;
+      }
+    });
+  } catch {
+    return false;
+  }
+}
+
+export function resolveOpengrepRules(
+  override = process.env.SHRIKE_OPENGREP_RULES,
+  userDir = join(homedir(), '.shrike', 'opengrep-rules'),
+  systemDir = '/opt/opengrep-rules',
+): string {
+  return override?.trim() || [userDir, systemDir].find(hasOpengrepRules) || 'auto';
+}
+
 export async function runOpengrep(
   targetPath: string,
   enabled: boolean,
@@ -253,7 +281,7 @@ export async function runOpengrep(
       status: { available: false, status: 'unavailable', path: null, signalCount: 0, detail: 'not installed' },
     };
   }
-  const rulesDir = process.env.SHRIKE_OPENGREP_RULES ?? (existsSync('/opt/opengrep-rules') ? '/opt/opengrep-rules' : 'auto');
+  const rulesDir = resolveOpengrepRules();
   const proc = Bun.spawn(
     [bin, 'scan', '--config', rulesDir, '--taint-intrafile', '--json', targetPath],
     { stdout: 'pipe', stderr: 'pipe' },
