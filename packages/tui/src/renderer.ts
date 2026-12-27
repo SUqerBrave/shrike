@@ -1,6 +1,5 @@
 import { basename } from 'node:path';
 import {
-  BUILTIN_LOGIN_PROVIDERS,
   CONFIG_PROFILES,
   ROLE_METADATA,
   evaluateModelRecommendation,
@@ -504,8 +503,15 @@ function renderLoginOverlay(state: TuiState, width: number, maxH: number): strin
 
   if (wiz.step === 'select_provider') {
     lines.push(style.dim('  Provider             Category            Auth        Description'));
-    BUILTIN_LOGIN_PROVIDERS.forEach((p, idx) => {
-      const st = state.authStatusMap[p.id];
+    const providers = Object.entries(state.authStatusMap);
+    const visibleCount = Math.max(8, maxH - 2) - 1;
+    const first = Math.max(0, Math.min(wiz.selectedProviderIdx, providers.length - visibleCount));
+    const selectedId = providers[wiz.selectedProviderIdx]?.[0];
+    if (selectedId && !getLoginProviderDef(selectedId)) {
+      hint = '↑/↓ select · Custom provider status · Esc close';
+    }
+    providers.slice(first, first + visibleCount).forEach(([id, st], idx) => {
+      const p = getLoginProviderDef(id);
       const badge =
         st?.expired
           ? style.red('expired  ')
@@ -518,11 +524,9 @@ function renderLoginOverlay(state: TuiState, width: number, maxH: number): strin
                 : st?.source === 'cli_harness'
                   ? style.green('cli      ')
                   : style.muted('-        ');
-      const row = `  ${p.id.padEnd(20)} ${p.category.padEnd(19)} ${badge}  ${p.name}`;
-      lines.push(idx === wiz.selectedProviderIdx ? style.selected(row) : row);
+      const row = `  ${id.padEnd(20)} ${(p?.category ?? 'custom').padEnd(19)} ${badge}  ${p?.name ?? 'Configured provider'}`;
+      lines.push(first + idx === wiz.selectedProviderIdx ? style.selected(row) : row);
     });
-    lines.push('');
-    lines.push(`  ${style.dim('Credentials are stored locally in ~/.shrike/auth.db (0600) — never in config.yml.')}`);
   } else {
     const def = wiz.providerId ? getLoginProviderDef(wiz.providerId) : undefined;
     lines.push(`  ${style.bold(def?.name ?? wiz.providerId ?? 'Provider')} ${style.dim(`(${def?.defaultPolicyZone ?? ''})`)}`);
@@ -736,6 +740,20 @@ export function renderFrame(state: TuiState, colsInput = 100, rowsInput = 28): s
       case 'login':
         box = renderLoginOverlay(state, overlayW, maxOverlayH);
         break;
+      case 'logout': {
+        const { logoutAccounts, logoutIndex } = state;
+        const count = maxOverlayH - 2;
+        const start = Math.max(0, logoutIndex - count + 1);
+        const lines = logoutAccounts.slice(start, start + count).map((account, index) => {
+          const label = `${account.providerId}  /  ${account.accountLabel}`;
+          return start + index === logoutIndex ? style.selected(`  > ${label}`) : `    ${label}`;
+        });
+        box = roundedBox(
+          `Provider Logout · 选择本地账号 (${logoutIndex + 1}/${logoutAccounts.length})`,
+          lines, overlayW, true, '↑/↓ 选择 · Enter 删除所选账号的本地凭据 · Esc 取消',
+        );
+        break;
+      }
       case 'findings':
         box = renderFindingsOverlay(state, overlayW, maxOverlayH);
         break;

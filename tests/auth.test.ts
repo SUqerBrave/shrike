@@ -397,6 +397,100 @@ describe('Runtimes & model discovery use AuthStore without env vars', () => {
 });
 
 describe('TUI /login & /logout overlay flow', () => {
+  test('/logout selects one stored account, supports cancel and handles an empty store', async () => {
+    const dir = makeTempDir();
+    const store = new AuthStore(join(dir, 'auth.db'));
+    const ctrl = new TuiController({ authStore: store, configPath: join(dir, 'config.yml') });
+    try {
+      await ctrl.executeCommand('/logout');
+      expect(ctrl.state.overlay).toBeNull();
+      expect(ctrl.state.transcript.at(-1)?.lines[0]).toContain('没有可退出');
+      for (const accountLabel of ['personal', 'work']) {
+        store.saveCredential({ providerId: 'dtmaas', accountLabel, type: 'api_key', accessToken: 'private-test-key' });
+      }
+      await ctrl.executeCommand('/logout');
+      expect(ctrl.state.overlay).toBe('logout');
+      const frame = renderFrame(ctrl.state, 90, 24);
+      expect(frame).toContain('personal');
+      expect(frame).toContain('work');
+      expect(frame).not.toContain('private-test-key');
+      await ctrl.handleKey({ name: 'escape', raw: '\x1b' });
+      expect(ctrl.state.overlay).toBeNull();
+      expect(store.listCredentials()).toHaveLength(2);
+      await ctrl.executeCommand('/logout');
+      await ctrl.handleKey({ name: 'down', raw: '' });
+      expect(ctrl.state.logoutIndex).toBe(1);
+      const selected = ctrl.state.logoutAccounts[1]!;
+      await ctrl.handleKey({ name: 'enter', raw: '\r' });
+      expect(ctrl.state.overlay).toBeNull();
+      expect(store.getCredential('dtmaas', selected.accountLabel)).toBeNull();
+      expect(store.listCredentials()).toHaveLength(1);
+      await ctrl.executeCommand('/logout dtmaas');
+      expect(store.hasCredential('dtmaas')).toBe(false);
+    } finally {
+      ctrl.dispose();
+      store.close();
+    }
+  });
+
+  test('dtmaas login preserves provider settings and stored credentials across failed rotation and restart', async () => {
+    setTempEnv('DTMAAS_API_KEY', undefined);
+    const dir = makeTempDir();
+    const dbPath = join(dir, 'auth.db');
+    const configPath = join(dir, 'config.yml');
+    const cachePath = join(dir, 'models.json');
+    const fetchImpl = (async (input, init) => {
+      expect(String(input)).toBe('https://maas-api.antdigital.com/v1/models');
+      const auth = new Headers(init?.headers).get('Authorization');
+      return auth === 'Bearer test-dtmaas-secret'
+        ? Response.json({ data: [{ id: 'test-model' }] })
+        : new Response(null, { status: 401 });
+    }) as typeof fetch;
+    const store = new AuthStore(dbPath);
+    const ctrl = new TuiController({ authStore: store, configPath, cachePath, fetchImpl });
+    const enter = { name: 'enter', raw: '\r' } as const;
+    try {
+      await ctrl.executeCommand('/login');
+      await ctrl.handleKey({ name: 'down', raw: '' });
+      await ctrl.handleKey(enter);
+      expect(ctrl.state.loginWizard.providerId).toBe('dtmaas');
+      expect(ctrl.state.loginWizard.step).toBe('input_key');
+      await ctrl.handleKey(enter);
+      expect(store.hasCredential('dtmaas')).toBe(false);
+      const key = 'test-dtmaas-secret';
+      await ctrl.handleKey({ name: 'char', char: key, raw: key });
+      expect(renderFrame(ctrl.state, 110, 30)).not.toContain(key);
+      await ctrl.handleKey(enter);
+      expect(store.getCredential('dtmaas')?.accessToken).toBe(key);
+      ctrl.state.config.providers.dtmaas!.timeoutSec = 240;
+      await ctrl.executeCommand('/login dtmaas');
+      await ctrl.handleKey({ name: 'char', char: key, raw: key });
+      await ctrl.handleKey(enter);
+      expect(ctrl.state.config.providers.dtmaas?.timeoutSec).toBe(240);
+      await ctrl.executeCommand('/save');
+      expect(readFileSync(configPath, 'utf8')).not.toContain(key);
+      await ctrl.executeCommand('/login dtmaas');
+      await ctrl.handleKey({ name: 'char', char: 'invalid', raw: 'invalid' });
+      await ctrl.handleKey(enter);
+      expect(ctrl.state.loginWizard.message).toContain('401');
+      expect(ctrl.state.loginWizard.input).toBe('');
+      expect(store.getCredential('dtmaas')?.accessToken).toBe(key);
+    } finally {
+      ctrl.dispose();
+      store.close();
+    }
+    const reopened = new AuthStore(dbPath);
+    const restarted = new TuiController({ authStore: reopened, configPath, cachePath, fetchImpl });
+    try {
+      expect(restarted.state.authStatusMap.dtmaas?.source).toBe('api_key');
+      await restarted.executeCommand('/logout dtmaas');
+      expect(reopened.hasCredential('dtmaas')).toBe(false);
+    } finally {
+      restarted.dispose();
+      reopened.close();
+    }
+  });
+
   test('masks API key input, validates live, persists to AuthStore, discovers models, and logs out', async () => {
     const dir = makeTempDir();
     const store = new AuthStore(join(dir, 'auth.db'));

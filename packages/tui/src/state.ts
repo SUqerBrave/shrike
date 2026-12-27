@@ -3,7 +3,7 @@ import type { ProviderDiscoveryResult } from '@shrike/router';
 import type { Finding, ModelRole, PolicyZone, Precondition, ShrikeConfig } from '@shrike/schema';
 
 export type TuiTab = 'audit' | 'models' | 'findings' | 'bench' | 'doctor';
-export type OverlayKind = 'models' | 'findings' | 'bench' | 'agents' | 'login';
+export type OverlayKind = 'models' | 'findings' | 'bench' | 'agents' | 'login' | 'logout';
 export type ModelHubTab = 'roles' | 'providers' | 'presets';
 
 export interface LoginWizardState {
@@ -100,6 +100,8 @@ export interface TuiState {
   discoveredCatalog: Record<string, ProviderDiscoveryResult>;
   discoveringModels: boolean;
   loginWizard: LoginWizardState;
+  logoutAccounts: Array<{ providerId: string; accountLabel: string }>;
+  logoutIndex: number;
   authStatusMap: Record<string, AuthStatusSummary>;
 
   // Audit execution & dynamic dock

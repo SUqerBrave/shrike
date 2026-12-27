@@ -216,6 +216,8 @@ export class TuiController {
         input: '',
       },
       authStatusMap: {},
+      logoutAccounts: [],
+      logoutIndex: 0,
 
       auditRunning: false,
       currentStage: 'idle',
@@ -661,20 +663,20 @@ export class TuiController {
   async openLoginOverlay(providerId?: string): Promise<void> {
     this.refreshAuthStatus();
     if (providerId) {
-      const idx = BUILTIN_LOGIN_PROVIDERS.findIndex((p) => p.id === providerId);
+      const idx = Object.keys(this.state.authStatusMap).indexOf(providerId);
       const def = getLoginProviderDef(providerId);
-      if (idx >= 0 && def) {
+      if (idx >= 0) {
         this.state.loginWizard = {
           step: 'select_provider',
           selectedProviderIdx: idx,
-          providerId: def.id,
+          providerId,
           selectedEndpointIdx: 0,
-          baseUrl: def.defaultBaseUrl ?? '',
-          protocol: def.defaultProtocol ?? 'openai',
+          baseUrl: def?.defaultBaseUrl ?? '',
+          protocol: def?.defaultProtocol ?? 'openai',
           input: '',
         };
         this.state.overlay = 'login';
-        await this.advanceLoginFromProvider(def);
+        if (def) await this.advanceLoginFromProvider(def);
         this.notify();
         return;
       }
@@ -747,6 +749,7 @@ export class TuiController {
     const protocol = wiz.protocol;
 
     wiz.step = 'validating';
+    wiz.input = '';
     wiz.message = `Validating ${baseUrl} (${protocol})...`;
     this.notify();
 
@@ -757,6 +760,7 @@ export class TuiController {
       fetchImpl: this.fetchImpl,
     });
 
+    if (this.state.loginWizard !== wiz || this.state.overlay !== 'login' || wiz.step !== 'validating') return;
     if (!validation.ok) {
       wiz.step = 'input_key';
       wiz.message = `Validation failed: ${validation.detail}`;
@@ -765,21 +769,21 @@ export class TuiController {
     }
 
     const store = this.authStore ?? getDefaultAuthStore();
-    store.saveCredential({
-      providerId: def.id,
-      type: 'api_key',
-      accountLabel: 'default',
-      accessToken: apiKey,
-      baseUrl,
-      metadata: { protocol, modelsCount: validation.modelsCount },
-    });
-
     try {
-      this.state.config = registerLoggedInProviderInConfig(this.state.config, def, {
+      const updated = registerLoggedInProviderInConfig(this.state.config, def, {
         baseUrl,
         protocol,
       });
-      this.state.configDirty = true;
+      store.saveCredential({
+        providerId: def.id,
+        type: 'api_key',
+        accountLabel: 'default',
+        accessToken: apiKey,
+        baseUrl,
+        metadata: { protocol, modelsCount: validation.modelsCount },
+      });
+      this.state.configDirty ||= JSON.stringify(updated.providers) !== JSON.stringify(this.state.config.providers);
+      this.state.config = updated;
     } catch (err) {
       wiz.step = 'input_key';
       wiz.message = err instanceof Error ? err.message : String(err);
@@ -789,7 +793,8 @@ export class TuiController {
 
     this.refreshAuthStatus();
     const masked = maskSecret(apiKey);
-    this.state.statusNotice = `Logged in "${def.id}" (${masked}) · ${validation.modelsCount} models (press [s] to save config)`;
+    const saveHint = this.state.configDirty ? ' (press [s] to save config)' : '';
+    this.state.statusNotice = `Logged in "${def.id}" (${masked}) · ${validation.modelsCount} models${saveHint}`;
     this.appendBlock(
       'assistant',
       [
@@ -805,14 +810,30 @@ export class TuiController {
     await this.refreshModelCatalog(def.id);
   }
 
-  private logoutProvider(providerId: string): void {
+  private openLogoutOverlay(): void {
     const store = this.authStore ?? getDefaultAuthStore();
-    const removed = store.deleteCredential(providerId);
+    this.state.logoutAccounts = store.listCredentials().map(({ providerId, accountLabel }) => ({
+      providerId,
+      accountLabel,
+    }));
+    if (!this.state.logoutAccounts.length) {
+      this.appendBlock('system', ['没有可退出的本地账号。环境变量提供的密钥需在终端中取消设置。']);
+      return;
+    }
+    this.state.logoutIndex = 0;
+    this.state.overlay = 'logout';
+    this.notify();
+  }
+
+  private logoutProvider(providerId: string, accountLabel?: string): void {
+    const store = this.authStore ?? getDefaultAuthStore();
+    const removed = store.deleteCredential(providerId, accountLabel);
     this.refreshAuthStatus();
+    const label = accountLabel ? `${providerId} / ${accountLabel}` : providerId;
     const msg =
       removed > 0
-        ? `Logged out "${providerId}" (removed ${removed} stored credential(s)).`
-        : `No stored credential found for "${providerId}".`;
+        ? `Logged out "${label}" (removed ${removed} stored credential(s)).`
+        : `No stored credential found for "${label}".`;
     this.state.statusNotice = msg;
     this.appendBlock('system', [msg]);
     this.notify();
@@ -822,30 +843,28 @@ export class TuiController {
     const wiz = this.state.loginWizard;
     if (wiz.step === 'validating') {
       if (key.name === 'escape') {
-        wiz.step = 'input_key';
-        wiz.message = 'Validation dismissed.';
+        this.state.loginWizard = { ...wiz, step: 'input_key', message: 'Validation dismissed.' };
         this.notify();
       }
       return;
     }
 
     if (wiz.step === 'select_provider') {
+      const providerIds = Object.keys(this.state.authStatusMap);
+      const def = getLoginProviderDef(providerIds[wiz.selectedProviderIdx] ?? '');
       if (key.name === 'escape') {
         this.state.overlay = null;
       } else if (key.name === 'up') {
         wiz.selectedProviderIdx =
-          (wiz.selectedProviderIdx - 1 + BUILTIN_LOGIN_PROVIDERS.length) %
-          BUILTIN_LOGIN_PROVIDERS.length;
+          (wiz.selectedProviderIdx - 1 + providerIds.length) % providerIds.length;
         wiz.message = undefined;
       } else if (key.name === 'down') {
-        wiz.selectedProviderIdx = (wiz.selectedProviderIdx + 1) % BUILTIN_LOGIN_PROVIDERS.length;
+        wiz.selectedProviderIdx = (wiz.selectedProviderIdx + 1) % providerIds.length;
         wiz.message = undefined;
-      } else if (key.char === 'x') {
-        const def = BUILTIN_LOGIN_PROVIDERS[wiz.selectedProviderIdx]!;
+      } else if (key.char === 'x' && def) {
         this.logoutProvider(def.id);
         return;
-      } else if (key.name === 'enter') {
-        const def = BUILTIN_LOGIN_PROVIDERS[wiz.selectedProviderIdx]!;
+      } else if (key.name === 'enter' && def) {
         await this.advanceLoginFromProvider(def);
       }
       this.notify();
@@ -995,7 +1014,7 @@ export class TuiController {
         break;
       case 'logout':
         if (!args[0]) {
-          this.appendBlock('error', ['Usage: /logout <provider-id>']);
+          this.openLogoutOverlay();
         } else {
           this.logoutProvider(args[0]);
         }
@@ -1384,6 +1403,10 @@ export class TuiController {
       } else if (key.char === 'l') {
         const pid = ids[this.state.selectedProviderIdx];
         const idx = pid ? BUILTIN_LOGIN_PROVIDERS.findIndex((p) => p.id === pid) : -1;
+        if (pid && idx < 0) {
+          await this.openLoginOverlay(pid);
+          return;
+        }
         this.refreshAuthStatus();
         this.state.loginWizard = {
           step: 'select_provider',
@@ -1520,6 +1543,22 @@ export class TuiController {
     }
     if (this.state.overlay === 'login') {
       await this.handleLoginOverlayKey(key);
+      return;
+    }
+    if (this.state.overlay === 'logout') {
+      const { logoutAccounts, logoutIndex } = this.state;
+      if (key.name === 'escape') {
+        this.state.overlay = null;
+      } else if (key.name === 'up' || key.name === 'down') {
+        const delta = key.name === 'up' ? -1 : 1;
+        this.state.logoutIndex = (logoutIndex + delta + logoutAccounts.length) % logoutAccounts.length;
+      } else if (key.name === 'enter') {
+        const account = logoutAccounts[logoutIndex]!;
+        this.state.overlay = null;
+        this.logoutProvider(account.providerId, account.accountLabel);
+        return;
+      }
+      this.notify();
       return;
     }
     if (this.state.overlay === 'findings') {
