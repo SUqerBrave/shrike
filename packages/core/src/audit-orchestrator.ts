@@ -229,6 +229,13 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
       targetPath: absTarget,
       config: opts.config.staticEngine,
       outputDir: join(runStore.runDir, 'static'),
+      onProgress: (detail) =>
+        eventBus.emit({
+          runId,
+          type: 'stage:changed',
+          stage: 'static',
+          detail,
+        }),
     });
 
     let selectedUnits = baseline.units;
@@ -579,6 +586,7 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
         sandboxSession: deferredSandbox,
         mode: selectedMode,
         targetBaseUrl: effectiveTargetUrl,
+        eventBus,
       });
     }
 
@@ -599,6 +607,7 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
         coordinator,
         toolBus,
         units: baseline.units,
+        eventBus,
       });
     }
 

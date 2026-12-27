@@ -13,6 +13,7 @@ import type {
   AgentSession,
   AgentTurnEvent,
   HealthCheckResult,
+  ResponseObserver,
   SessionSpec,
   ToolCallPayload,
 } from '../types';
@@ -159,7 +160,7 @@ export class OpenAICompatRuntime implements AgentRuntime {
       apiKey: auth.apiKey,
       spec,
       capabilities: caps,
-      defaultTimeoutSec: provider.timeoutSec ?? 120,
+      defaultTimeoutSec: provider.timeoutSec ?? 240,
     });
   }
 }
@@ -214,7 +215,8 @@ class OpenAICompatSession implements AgentSession {
     }
   }
 
-  async *send(input: AgentInputMessage): AsyncIterable<AgentTurnEvent> {
+  async *send(input: AgentInputMessage, onResponse?: ResponseObserver): AsyncIterable<AgentTurnEvent> {
+    const prevMsgLen = this.messages.length;
     if (input.role === 'user') {
       this.messages.push({ role: 'user', content: input.content });
     } else if (input.role === 'tool_result') {
@@ -251,7 +253,7 @@ class OpenAICompatSession implements AgentSession {
     try {
       const events: AgentTurnEvent[] = [];
       try {
-        for await (const ev of this.executeRequest(true, controller.signal, started)) {
+        for await (const ev of this.executeRequest(true, controller.signal, started, onResponse)) {
           events.push(ev);
         }
       } catch (streamErr) {
@@ -264,7 +266,7 @@ class OpenAICompatSession implements AgentSession {
             timestampMs: Date.now(),
           };
           events.length = 0;
-          for await (const ev of this.executeRequest(false, controller.signal, started)) {
+          for await (const ev of this.executeRequest(false, controller.signal, started, onResponse)) {
             events.push(ev);
           }
         } else {
@@ -275,6 +277,7 @@ class OpenAICompatSession implements AgentSession {
         yield ev;
       }
     } catch (err) {
+      this.messages.length = prevMsgLen;
       const message = err instanceof Error ? err.message : String(err);
       yield {
         type: 'error',
@@ -319,6 +322,7 @@ class OpenAICompatSession implements AgentSession {
     stream: boolean,
     parentSignal: AbortSignal,
     startedMs: number,
+    onResponse?: ResponseObserver,
   ): AsyncIterable<AgentTurnEvent> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -333,6 +337,7 @@ class OpenAICompatSession implements AgentSession {
       body: JSON.stringify(this.buildPayload(stream)),
       signal: parentSignal,
     });
+    onResponse?.(res.status, res.headers);
 
     if (!res.ok) {
       const errText = await res.text();

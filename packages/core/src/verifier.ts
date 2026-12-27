@@ -20,6 +20,7 @@ import {
 import type { RunStore } from '@shrike/store';
 import { runAgentLoop } from './agent-loop';
 import type { AgentCoordinator } from './coordinator';
+import type { ShrikeEventBus } from './events';
 
 export function buildVerificationTicket(
   finding: Finding,
@@ -153,6 +154,7 @@ export async function runDynamicVerificationStage(opts: {
   sandboxSession: SandboxSession;
   mode: VerificationMode;
   targetBaseUrl?: string;
+  eventBus?: ShrikeEventBus;
 }): Promise<{ verified: number; ruledOut: number; staticOnly: number }> {
   const candidates = opts.runStore
     .listFindings()
@@ -310,6 +312,8 @@ export async function runDynamicVerificationStage(opts: {
         maxBudgetUsd: null,
         maxWallClockSec: opts.config.budget.maxWallClockSecPerAgent,
         submitGraceTurns: opts.config.budget.submitGraceTurns,
+        eventBus: opts.eventBus,
+        runId: opts.runId,
       });
       await session.close();
 

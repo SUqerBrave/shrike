@@ -83,10 +83,12 @@ export interface AgentSession {
   readonly providerId: string;
   readonly modelId: string;
   readonly policyZone: PolicyZone;
-  send(input: AgentInputMessage): AsyncIterable<AgentTurnEvent>;
+  send(input: AgentInputMessage, onResponse?: ResponseObserver): AsyncIterable<AgentTurnEvent>;
   cancel(mode?: 'after_turn' | 'immediate'): Promise<void>;
   close(): Promise<void>;
 }
+
+export type ResponseObserver = (status: number, headers: Headers) => void;
 
 export interface HealthCheckResult {
   readonly ok: boolean;

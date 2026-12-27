@@ -48,7 +48,24 @@ export type ShrikeEventPayload =
       readonly summary?: string;
     }
   | {
+      readonly type: 'agent:turn';
+      readonly agentId: string;
+      readonly turn: number;
+      readonly maxTurns: number;
+      readonly providerId: string;
+      readonly modelId: string;
+    }
+  | {
+      readonly type: 'provider:response';
+      readonly providerId: string;
+      readonly modelId: string;
+      readonly status: number;
+      readonly remainingRequests?: number;
+      readonly requestLimit?: number;
+    }
+  | {
       readonly type: 'agent:text';
+      readonly retryAttempt?: number;
       readonly agentId: string;
       readonly text: string;
     }
@@ -57,6 +74,7 @@ export type ShrikeEventPayload =
       readonly agentId: string;
       readonly toolName: string;
       readonly callId: string;
+      readonly argsSummary?: string;
     }
   | {
       readonly type: 'tool:result';
@@ -67,6 +85,7 @@ export type ShrikeEventPayload =
     }
   | {
       readonly type: 'finding:saved';
+      readonly agentId?: string;
       readonly findingId: string;
       readonly title: string;
       readonly severity: FindingSeverity;
@@ -75,6 +94,7 @@ export type ShrikeEventPayload =
     }
   | {
       readonly type: 'usage:updated';
+      readonly agentId?: string;
       readonly role: ModelRole;
       readonly providerId: string;
       readonly modelId: string;

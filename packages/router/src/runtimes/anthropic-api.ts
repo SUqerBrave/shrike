@@ -6,6 +6,7 @@ import type {
   AgentSession,
   AgentTurnEvent,
   HealthCheckResult,
+  ResponseObserver,
   SessionSpec,
 } from '../types';
 
@@ -131,7 +132,8 @@ class AnthropicApiSession implements AgentSession {
     );
   }
 
-  async *send(input: AgentInputMessage): AsyncIterable<AgentTurnEvent> {
+  async *send(input: AgentInputMessage, onResponse?: ResponseObserver): AsyncIterable<AgentTurnEvent> {
+    const prevMsgLen = this.messages.length;
     if (input.role === 'user') {
       this.messages.push({ role: 'user', content: input.content });
     } else if (input.role === 'tool_result') {
@@ -191,8 +193,10 @@ class AnthropicApiSession implements AgentSession {
         body: JSON.stringify(payload),
         signal: controller.signal,
       });
+      onResponse?.(res.status, res.headers);
 
       if (!res.ok) {
+        this.messages.length = prevMsgLen;
         const errText = await res.text();
         yield {
           type: 'error',
@@ -256,6 +260,7 @@ class AnthropicApiSession implements AgentSession {
         timestampMs: Date.now(),
       };
     } catch (err) {
+      this.messages.length = prevMsgLen;
       yield {
         type: 'error',
         payload: { message: err instanceof Error ? err.message : String(err), retryable: true },

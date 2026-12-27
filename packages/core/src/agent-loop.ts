@@ -38,6 +38,29 @@ const SUBMISSION_TOOLS = new Set([
   'submit_patch_review',
 ]);
 
+function summarizeToolArgs(args: Record<string, unknown>): string {
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(args)) {
+    if (parts.length >= 3) break;
+    let raw: string;
+    if (typeof v === 'string') {
+      raw = v.replace(/\s+/g, ' ').trim();
+    } else if (v === null || v === undefined || typeof v === 'number' || typeof v === 'boolean') {
+      raw = String(v);
+    } else {
+      try {
+        raw = JSON.stringify(v);
+      } catch {
+        raw = String(v);
+      }
+    }
+    if (raw.length > 48) raw = `${raw.slice(0, 47)}…`;
+    parts.push(`${k}=${raw}`);
+  }
+  const joined = parts.join(' ');
+  return joined.length > 140 ? `${joined.slice(0, 139)}…` : joined;
+}
+
 export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopResult> {
   let turns = 0;
   let finalText = '';
@@ -49,6 +72,21 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
   let effectiveMaxTurns = opts.maxTurns;
   let graceUsed = 0;
   const maxGrace = opts.submitGraceTurns ?? 2;
+  const recordResponse = (status: number, headers: Headers) => {
+    const readCount = (key: string) => {
+      const value = headers.get(`x-ratelimit-${key}-requests`) ?? headers.get(`anthropic-ratelimit-requests-${key}`);
+      return value && /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : undefined;
+    };
+    opts.eventBus?.emit({
+      runId: opts.runId,
+      type: 'provider:response',
+      providerId: opts.session.providerId,
+      modelId: opts.session.modelId,
+      status,
+      remainingRequests: readCount('remaining'),
+      requestLimit: readCount('limit'),
+    });
+  };
   const loopStartedMs = Date.now();
   const turnWarnThreshold = Math.max(3, Math.ceil(opts.maxTurns * 0.25));
 
@@ -69,6 +107,15 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
     }
 
     turns += 1;
+    opts.eventBus?.emit({
+      runId: opts.runId,
+      type: 'agent:turn',
+      agentId: opts.toolContext.agentId,
+      turn: turns,
+      maxTurns: effectiveMaxTurns,
+      providerId: opts.session.providerId,
+      modelId: opts.session.modelId,
+    });
     const notices: string[] = [];
 
     // Budget guard (applies to metered_usd providers); warnings ride inline instead of burning a turn
@@ -98,7 +145,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
     let turnText = '';
     let turnError: string | undefined;
 
-    for await (const ev of opts.session.send(inputToSend)) {
+    for await (const ev of opts.session.send(inputToSend, recordResponse)) {
       if (ev.type === 'text_delta') {
         turnText += ev.payload.text;
       } else if (ev.type === 'tool_call') {
@@ -114,6 +161,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
         opts.eventBus?.emit({
           runId: opts.runId,
           type: 'usage:updated',
+          agentId: opts.toolContext.agentId,
           role: opts.toolContext.role,
           providerId: opts.session.providerId,
           modelId: opts.session.modelId,
@@ -175,12 +223,14 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
         continue;
       }
       const args = call.parsedArguments ?? {};
+      const argsSummary = summarizeToolArgs(args);
       opts.eventBus?.emit({
         runId: opts.runId,
         type: 'tool:call',
         agentId: opts.toolContext.agentId,
         toolName: call.name,
         callId: call.id,
+        ...(argsSummary ? { argsSummary } : {}),
       });
       const result = await opts.toolBus.invoke(opts.toolContext, call.name, args);
       opts.toolContext.runStore.appendMessage(opts.toolContext.agentId, 'tool_result', {
@@ -188,30 +238,42 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
         name: call.name,
         result,
       });
+      const resultSummary =
+        typeof result.error === 'string'
+          ? result.error.slice(0, 140)
+          : typeof result.summary === 'string'
+            ? result.summary.slice(0, 140)
+            : typeof result.exitCode === 'number'
+              ? `exit=${result.exitCode}`
+              : undefined;
       opts.eventBus?.emit({
         runId: opts.runId,
         type: 'tool:result',
         agentId: opts.toolContext.agentId,
         toolName: call.name,
         success: result.success === true,
-        summary: typeof result.error === 'string' ? result.error.slice(0, 120) : undefined,
+        ...(resultSummary ? { summary: resultSummary } : {}),
       });
       if (
         (call.name === 'submit_finding' || call.name === 'submit_dependency_finding') &&
         result.success === true &&
-        result.finding &&
-        typeof result.finding === 'object'
+        result.duplicate !== true
       ) {
-        const saved = result.finding as Finding;
-        opts.eventBus?.emit({
-          runId: opts.runId,
-          type: 'finding:saved',
-          findingId: saved.id,
-          title: saved.title,
-          severity: saved.severity,
-          category: saved.category,
-          state: saved.state,
-        });
+        const saved = typeof result.findingId === 'string'
+          ? opts.toolContext.runStore.getFinding(result.findingId)
+          : result.finding as Finding | undefined;
+        if (saved) {
+          opts.eventBus?.emit({
+            runId: opts.runId,
+            type: 'finding:saved',
+            agentId: opts.toolContext.agentId,
+            findingId: saved.id,
+            title: saved.title,
+            severity: saved.severity,
+            category: saved.category,
+            state: saved.state,
+          });
+        }
       }
       if (SUBMISSION_TOOLS.has(call.name) && result.success !== true) {
         hadFailedSubmission = true;

@@ -12,6 +12,7 @@ import type { RunStore } from '@shrike/store';
 import { WorktreeSession, type WorktreeCheckResult } from '@shrike/worktree';
 import { runAgentLoop } from './agent-loop';
 import type { AgentCoordinator } from './coordinator';
+import type { ShrikeEventBus } from './events';
 
 export interface PatchStageSummary {
   readonly approved: string[];
@@ -27,6 +28,7 @@ export async function runPatchAndBlindReviewStage(opts: {
   coordinator: AgentCoordinator;
   toolBus: ToolBus;
   units: readonly AuditUnit[];
+  eventBus?: ShrikeEventBus;
 }): Promise<PatchStageSummary> {
   const candidates = opts.runStore
     .listFindings()
@@ -105,6 +107,8 @@ export async function runPatchAndBlindReviewStage(opts: {
         maxBudgetUsd: opts.config.budget.maxUsd,
         maxWallClockSec: opts.config.budget.maxWallClockSecPerAgent,
         submitGraceTurns: opts.config.budget.submitGraceTurns,
+        eventBus: opts.eventBus,
+        runId: opts.runId,
       });
       await authorSession.close();
       opts.coordinator.setStatus(authorId, 'completed');
@@ -195,6 +199,8 @@ export async function runPatchAndBlindReviewStage(opts: {
         maxBudgetUsd: opts.config.budget.maxUsd,
         maxWallClockSec: opts.config.budget.maxWallClockSecPerAgent,
         submitGraceTurns: opts.config.budget.submitGraceTurns,
+        eventBus: opts.eventBus,
+        runId: opts.runId,
       });
       await reviewerSession.close();
 

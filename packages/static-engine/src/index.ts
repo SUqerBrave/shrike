@@ -29,6 +29,7 @@ export async function runStaticBaseline(opts: {
   targetPath: string;
   config?: Partial<StaticEngineConfig>;
   outputDir?: string;
+  onProgress?: (detail: string) => void;
 }): Promise<StaticBaselineResult> {
   const absTarget = resolve(opts.targetPath);
   const scannersCfg = opts.config?.scanners ?? {
@@ -38,16 +39,30 @@ export async function runStaticBaseline(opts: {
     trivyFs: true,
   };
 
+  opts.onProgress?.('Running tree-sitter indexer, opengrep, gitleaks, and trivy in parallel...');
+
   // Run tree-sitter indexer, opengrep, gitleaks, and trivy in parallel
   const [units, opengrepRes, gitleaksRes, trivyRes] = await Promise.all([
     runNativeIndexer({
       root: absTarget,
       ignoreGlobs: opts.config?.ignoreGlobs ?? [],
       maxDepth: opts.config?.maxCallChainDepth ?? 6,
+    }).then((res) => {
+      opts.onProgress?.(`shrike-indexer: ${res.length} audit unit(s)`);
+      return res;
     }),
-    runOpengrep(absTarget, scannersCfg.opengrep),
-    runGitleaks(absTarget, scannersCfg.gitleaks),
-    runTrivyFs(absTarget, scannersCfg.trivyFs),
+    runOpengrep(absTarget, scannersCfg.opengrep).then((res) => {
+      opts.onProgress?.(`opengrep: ${res.signals.length} signal(s) (${res.status.status})`);
+      return res;
+    }),
+    runGitleaks(absTarget, scannersCfg.gitleaks).then((res) => {
+      opts.onProgress?.(`gitleaks: ${res.signals.length} signal(s) (${res.status.status})`);
+      return res;
+    }),
+    runTrivyFs(absTarget, scannersCfg.trivyFs).then((res) => {
+      opts.onProgress?.(`trivy: ${res.dependencies.length} dep vuln(s) (${res.status.status})`);
+      return res;
+    }),
   ]);
 
   // Two-stage Strix pattern: feed opengrep's scanned scope into ast-grep
@@ -56,6 +71,7 @@ export async function runStaticBaseline(opts: {
     scannersCfg.astGrep,
     opengrepRes.scannedPaths,
   );
+  opts.onProgress?.(`ast-grep: ${astGrepRes.signals.length} signal(s) (${astGrepRes.status.status})`);
 
   const signals: StaticSignal[] = [
     ...opengrepRes.signals,
