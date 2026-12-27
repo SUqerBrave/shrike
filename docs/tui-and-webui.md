@@ -22,7 +22,7 @@ Shrike 采用 **事件驱动控制面（Event-Driven Control Plane）**，将审
      - **`Roles (7)`**：`↑/↓` 选角色、`Enter` 打开 **可模糊搜索 + 支持直接输入 `<provider>/<model>` 的同域选择器**、`e` 切换 `effort`、`t` 实测连通、`s` 校验 PolicyZone 并保存。
      - **`Providers`**：实时显示 `AUTH:STORED` / `AUTH:OAUTH` / `ENV` / `CLI` / `UNAUTH` 状态；`l` 打开登录向导、`x` 注销已存凭据、`Enter` 内联修改字段（`baseUrl` / `apiKeyEnv` / `command`）、`a` 直接新增本地 `openai_compat` Provider。
      - **`Presets (4)`**：一键应用 `hybrid-byos` / `direct-api` / `max-quality` / `budget-saver`。
-     - **`Requests`**：查看 HTTP/retry/额度统计；`↑/↓` 选择设置，`←/→` 调整，`PgUp/PgDn` 滚动统计，`s` 保存。Agent/PoC 上限在**下次审计**生效；每 Provider 在途请求限制与 retry/fallback 策略由当前运行的**后续请求和恢复决策**读取。面板还会显示跨进程协调 daemon 状态（PID、在途/等待数，或不可用时回退本进程）。
+     - **`Requests`**：查看 HTTP/retry/额度统计；`↑/↓` 选择设置，`←/→` 调整，`PgUp/PgDn` 滚动统计，`s` 保存。Agent/PoC 上限在**下次审计**生效；每 Provider 在途请求限制与 retry/fallback 策略由当前运行的**后续请求和恢复决策**读取。选择配额组即可调整 off / fixed / adaptive、RPM、TPM 和突发容量，修改后重新计算排队请求。面板显示 daemon 状态、近一分钟的请求数与 Token 用量、有效 RPM、排队 P50/P95、429、重试和冷却倒计时。分组方式见 [模型路由](model-router.md)。
    - **`Ctrl+O` / `/findings` — 缺陷与前置条件确认窗**（`p` 设为 `protected` / `u` 设为 `unprotected`）。
    - **`Ctrl+B` / `/bench` — 评测中心**（`r` 直接实跑 `golden-appsec` `static-baseline`）。
    - **`Ctrl+G` / `/agents` — 实时 Agent 拓扑树**。

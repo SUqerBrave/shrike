@@ -108,10 +108,9 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
     retryBackoffMaxMs: opts.retryBackoffMaxMs,
     retryMaxWaitMs: opts.retryMaxWaitMs,
     retryRandom: opts.retryRandom,
-    wallRemaining: () =>
-      !opts.maxWallClockSec ||
-      opts.maxWallClockSec <= 0 ||
-      Date.now() - loopStartedMs < opts.maxWallClockSec * 1000,
+    deadlineMs: opts.maxWallClockSec && opts.maxWallClockSec > 0
+      ? loopStartedMs + opts.maxWallClockSec * 1000
+      : undefined,
     onResponse: recordResponse,
     onUsage: (session, usage) => {
       opts.router.ledger.record({
@@ -208,6 +207,9 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
     opts.toolContext.runStore.appendMessage(opts.toolContext.agentId, inputToSend.role, inputToSend);
 
     const recoveredTurn = await recovery.run(inputToSend);
+    if (recoveredTurn.wallClockExceeded) {
+      return { turns, completed: false, finalText, stopReason: 'wall_clock_exceeded' };
+    }
     if (recoveredTurn.aborted) {
       return {
         turns,

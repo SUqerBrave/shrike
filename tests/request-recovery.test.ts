@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   AuthStore,
+  HarnessRuntime,
   ManagedAgentSession,
   ModelRouter,
   ProviderRequestLimiter,
@@ -411,5 +412,131 @@ describe('Provider request limits and layered recovery', () => {
     expect(recovered).toMatchObject({ kind: 'model', fromRef: fallback.ref, toRef: primary.ref });
     expect(session.providerId).toBe(primary.providerId);
     await session.close();
+  });
+});
+
+describe('recovery boundaries', () => {
+  const input = { role: 'user' as const, content: 'go' };
+
+  function failingSession(onSend: () => void): AgentSession {
+    return {
+      ...textSession('mock', 'model'),
+      async *send() {
+        onSend();
+        yield { type: 'error', payload: { message: 'HTTP 503', retryable: true }, timestampMs: Date.now() };
+      },
+    };
+  }
+
+  test('each model gets its full attempt count after transient failures', async () => {
+    const { config } = loadConfig(EXAMPLE_CONFIG);
+    config.retry.maxAttemptsPerModel = 2;
+    config.modelRoles.auditor_deep!.primary = 'anthropic_api/claude-sonnet-4.5';
+    config.retry.fallbackChains.auditor_deep = ['openai_api/gpt-5.4'];
+    const attempts: string[] = [];
+    const router = new ModelRouter(config, allRuntimes({
+      kind: 'openai_compat',
+      async healthCheck() { return { ok: true, latencyMs: 0 }; },
+      async spawnSession(spec) { return failingSession(() => attempts.push(spec.modelId)); },
+    }));
+    const session = await router.spawnForRole('auditor_deep', baseSpec());
+    try {
+      await new TurnRecovery({ session, retryConfig: () => config.retry, retryBackoffBaseMs: 0 }).run(input);
+      expect(attempts).toEqual(['claude-sonnet-4.5', 'claude-sonnet-4.5', 'gpt-5.4', 'gpt-5.4']);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('wait cap is cumulative within each turn', async () => {
+    const waits: number[] = [];
+    const recovery = new TurnRecovery({
+      session: failingSession(() => {}),
+      retryBackoffBaseMs: 60, retryBackoffMaxMs: 60, retryMaxWaitMs: 100,
+      retryRandom: () => 1, retryWait: async (ms) => { waits.push(ms); },
+    });
+    for (let i = 0; i < 2; i++) expect((await recovery.run(input)).error).toContain('120ms cumulative wait');
+    expect(waits).toEqual([60, 60]);
+  });
+
+  test('deadline prevents both oversized waits and sends after a late wakeup', async () => {
+    let attempts = 0;
+    let waits = 0;
+    const session = failingSession(() => { attempts++; });
+    const tooLong = await new TurnRecovery({
+      session, deadlineMs: Date.now() + 1000, retryBackoffBaseMs: 5000,
+      retryWait: async () => { waits++; },
+    }).run(input);
+    expect(tooLong.wallClockExceeded).toBe(true);
+    expect(waits).toBe(0);
+    const late = await new TurnRecovery({
+      session, wallRemaining: () => waits === 0, retryWait: async () => { waits++; },
+    }).run(input);
+    expect(late.wallClockExceeded).toBe(true);
+    expect(waits).toBe(1);
+    expect(attempts).toBe(2);
+  });
+
+  test('a queued request expires without entering the runtime or leaking a slot', async () => {
+    const { config } = loadConfig(EXAMPLE_CONFIG);
+    const limiter = new ProviderRequestLimiter();
+    config.requestLimits.maxInFlightRequests = { claude_code: 1 };
+    const release = await limiter.acquire('claude_code', 1);
+    let sends = 0;
+    const router = new ModelRouter(config, allRuntimes({
+      kind: 'openai_compat',
+      async healthCheck() { return { ok: true, latencyMs: 0 }; },
+      async spawnSession() { return failingSession(() => { sends++; }); },
+    }), { requestLimiter: limiter });
+    const session = await router.spawnForRole('auditor_deep', baseSpec());
+    try {
+      const result = await new TurnRecovery({ session, deadlineMs: Date.now() + 25 }).run(input);
+      expect(result.wallClockExceeded).toBe(true);
+      expect(sends).toBe(0);
+    } finally {
+      release();
+      await session.close();
+    }
+    const releaseNext = await limiter.acquire('claude_code', 1, AbortSignal.timeout(500));
+    releaseNext();
+  });
+
+  test('skips cooling candidates and real Harness sessions that cannot import history', async () => {
+    const { config } = loadConfig(EXAMPLE_CONFIG);
+    config.providers.claude_code!.command = process.execPath;
+    const harness = new HarnessRuntime(config.providers, 'harness_acp');
+    const candidates = ['anthropic_api', 'cooling', 'claude_code', 'openai_api'].map((providerId) => ({
+      ref: providerId + '/model', providerId, modelId: 'model', provider: config.providers[providerId]!,
+    }));
+    const spawns: string[] = [];
+    let imported: readonly AgentHistoryEntry[] = [];
+    const session = new ManagedAgentSession({
+      session: { ...textSession('anthropic_api', 'model'), exportHistory: () => [input] },
+      target: candidates[0]!, targetIndex: 0, candidates,
+      async spawnTarget(target) {
+        spawns.push(target.providerId);
+        if (target.providerId === 'claude_code') {
+          return harness.spawnSession({
+            ...baseSpec(), providerId: target.providerId, role: 'auditor_deep',
+            policyZone: 'defensive_frontier', modelId: 'model', effort: 'high',
+          });
+        }
+        return {
+          ...textSession(target.providerId, 'model'),
+          importHistory(history) { imported = history; },
+        };
+      },
+      listCredentialIds: () => [], getRequestLimit: () => undefined,
+      getCooldown: (ref) => ref === 'cooling/model' ? Date.now() + 60000 : undefined,
+      noteCooldown: () => {}, limiter: new ProviderRequestLimiter(),
+    });
+    try {
+      await session.recover({ message: 'HTTP 503', quotaExhausted: false, cooldownMs: 1000 });
+      expect(spawns).toEqual(['claude_code', 'openai_api']);
+      expect(imported).toEqual([input]);
+      expect(session.providerId).toBe('openai_api');
+    } finally {
+      await session.close();
+    }
   });
 });

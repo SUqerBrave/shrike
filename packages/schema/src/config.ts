@@ -63,6 +63,7 @@ export type ProviderCapabilities = z.infer<typeof ProviderCapabilitiesSchema>;
 
 export const ProviderConfigSchema = z.object({
   runtime: RuntimeKindSchema,
+  rateLimitGroup: z.string().trim().min(1).optional(),
   adapter: z.enum(['anthropic', 'openai', 'gemini']).optional(),
   command: z.string().min(1).optional(),
   defaultArgs: z.array(z.string()).optional(),
@@ -115,7 +116,26 @@ export const RetryConfigSchema = z.object({
 });
 export type RetryConfig = z.infer<typeof RetryConfigSchema>;
 
+export const AdaptiveRateSchema = z.object({
+  initialRequestsPerMinute: z.number().int().positive().default(30),
+  minRequestsPerMinute: z.number().int().positive().default(5),
+  increaseStep: z.number().int().positive().default(5),
+  decreaseFactor: z.number().gt(0).lt(1).default(0.5),
+  recoveryIntervalSec: z.number().int().positive().default(30),
+});
+
+export const RateLimitSchema = z.object({
+  mode: z.enum(['off', 'fixed', 'adaptive']).default('fixed'),
+  requestsPerMinute: z.number().int().positive().default(60),
+  tokensPerMinute: z.number().int().positive().optional(),
+  burst: z.number().int().positive().default(1),
+});
+export type RateLimit = z.infer<typeof RateLimitSchema>;
+
 export const RequestLimitsConfigSchema = z.object({
+  rateLimits: z.record(z.string().min(1), RateLimitSchema).default({}),
+  adaptive: AdaptiveRateSchema.default({}),
+  maxQueueWaitMs: z.number().int().nonnegative().default(120000),
   maxInFlightRequests: z.record(z.string().min(1), z.number().int().positive()).default({}),
 });
 export type RequestLimitsConfig = z.infer<typeof RequestLimitsConfigSchema>;

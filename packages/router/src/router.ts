@@ -11,11 +11,12 @@ import {
   type ShrikeConfig,
 } from '@shrike/schema';
 import { listProviderCredentialCandidates, type AuthStore } from './auth-store';
+import { ratePolicy } from './provider-governor';
 import { ManagedAgentSession } from './managed-session';
 import { ProviderRequestLimiter, processProviderRequestLimiter } from './request-limiter';
 import { getProcessProviderSlotBroker, getProcessProviderSlotStatus } from './provider-slots-client';
 import type { ProviderSlotBroker, ProviderSlotBrokerStatus } from './provider-slots-protocol';
-import { calculateRetryBackoffDelayMs, waitForRetry } from './retry-policy';
+import { RetryBudget, calculateRetryBackoffDelayMs, waitForRetry } from './retry-policy';
 import { AnthropicApiRuntime } from './runtimes/anthropic-api';
 import { HarnessRuntime } from './runtimes/harness';
 import { OpenAICompatRuntime } from './runtimes/openai-compat';
@@ -110,6 +111,7 @@ export class ModelRouter {
   private readonly liveConfig?: () => ShrikeConfig;
   private readonly authStore?: AuthStore;
   private readonly runtimes: Map<string, AgentRuntime>;
+  private readonly countInputTokens?: (model: string, serializedBody: string) => number;
   private readonly requestLimiter: ProviderRequestLimiter;
   private readonly slotBroker?: ProviderSlotBroker;
   private readonly coordinationKey?: string;
@@ -122,6 +124,7 @@ export class ModelRouter {
       authStore?: AuthStore;
       getConfig?: () => ShrikeConfig;
       requestLimiter?: ProviderRequestLimiter;
+      countInputTokens?: (model: string, serializedBody: string) => number;
       coordinationKey?: string;
       slotBroker?: ProviderSlotBroker | false | null;
     },
@@ -130,6 +133,7 @@ export class ModelRouter {
     this.initialConfig = config;
     this.liveConfig = opts?.getConfig;
     this.authStore = opts?.authStore;
+    this.countInputTokens = opts?.countInputTokens;
     this.requestLimiter = opts?.requestLimiter ?? processProviderRequestLimiter;
     this.coordinationKey = opts?.coordinationKey;
     if (opts && 'slotBroker' in opts) {
@@ -156,7 +160,7 @@ export class ModelRouter {
     if (this.slotBroker?.status) return this.slotBroker.status();
     if (this.slotBroker) return { state: 'idle' };
     if (this.coordinationKey) return getProcessProviderSlotStatus(this.coordinationKey);
-    return { state: 'disabled', detail: 'no coordination key' };
+    return { state: 'disabled', detail: 'no coordination key', rates: this.requestLimiter.governor.snapshots() };
   }
 
   get config(): ShrikeConfig {
@@ -219,10 +223,16 @@ export class ModelRouter {
     const tried: string[] = [];
     let lastError: unknown;
 
-    const spawnTarget = async (target: ResolvedModelTarget, credentialId?: number): Promise<AgentSession> => {
+    const initialBudget = new RetryBudget();
+    const spawnTarget = async (
+      target: ResolvedModelTarget,
+      credentialId?: number,
+      budget = initialBudget,
+    ): Promise<AgentSession> => {
       const runtime = this.getRuntime(target.provider);
       let attempt = 1;
       for (;;) {
+        if (!budget.fitsDeadline()) throw new Error('Agent wall-clock deadline reached');
         try {
           const spec: SessionSpec & { providerId: string; credentialId?: number } = {
             ...baseSpec,
@@ -243,9 +253,11 @@ export class ModelRouter {
             throw error;
           }
           const delayMs = calculateRetryBackoffDelayMs(retry.backoffBaseMs, attempt, retry.backoffMaxMs);
-          if (retry.maxWaitMs > 0 && delayMs > retry.maxWaitMs) {
-            throw new Error(`Retry requires ${delayMs}ms wait, exceeds retry.maxWaitMs (${retry.maxWaitMs}ms). Original error: ${error instanceof Error ? error.message : String(error)}`);
+          if (!budget.fitsDeadline(delayMs)) throw error;
+          if (budget.exceedsWaitCap(delayMs, retry.maxWaitMs)) {
+            throw new Error(`Retry requires ${budget.waitedMs + delayMs}ms cumulative wait, exceeds retry.maxWaitMs (${retry.maxWaitMs}ms). Original error: ${error instanceof Error ? error.message : String(error)}`);
           }
+          budget.waitedMs += delayMs;
           await waitForRetry(delayMs, baseSpec.signal);
           attempt += 1;
         }
@@ -264,6 +276,11 @@ export class ModelRouter {
           spawnTarget,
           listCredentialIds: (providerId) =>
             listProviderCredentialCandidates(providerId, this.authStore).map((cred) => cred.id),
+          getRatePolicy: provider => ratePolicy(this.config, provider),
+          getMaxQueueWait: () => this.config.requestLimits.maxQueueWaitMs,
+          countInputTokens: this.countInputTokens,
+          outputReserve: baseSpec.maxOutputTokens,
+          systemPrompt: baseSpec.systemPrompt,
           getRequestLimit: (providerId) => this.config.requestLimits.maxInFlightRequests[providerId],
           getCooldown: (ref) => this.cooldowns.get(ref),
           noteCooldown: (ref, until) => this.cooldowns.set(ref, until),

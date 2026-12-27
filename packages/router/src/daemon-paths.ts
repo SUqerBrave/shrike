@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 
 export const SHRIKE_DAEMON_PROTOCOL_VERSION = 1;
 export const PROVIDER_SLOTS_KIND = 'provider-slots';
-export const PROVIDER_SLOTS_VERSION = 1;
+export const PROVIDER_SLOTS_VERSION = 2;
 export const SHRIKE_DAEMON_BUILD = '0.1.0';
 
 export const DAEMON_DIR_ENV = 'SHRIKE_DAEMON_DIR';

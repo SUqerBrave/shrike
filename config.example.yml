@@ -198,6 +198,26 @@ retry:
 # ------------------------------------------------------------------------------
 requestLimits:
   maxInFlightRequests: {}
+  # 默认不启用速率限制。取消下面示例的注释并替换 rateLimits: {} 即可启用。
+  # 同一上游的多个 Provider 可设置相同的 rateLimitGroup，并按组名配置规则。
+  rateLimits: {}
+  # rateLimits:
+  #   anthropic_api:
+  #     mode: adaptive            # off / fixed / adaptive
+  #     requestsPerMinute: 60
+  #     tokensPerMinute: 200000   # 省略时不限制 TPM
+  #     burst: 3
+  #   local_utility:
+  #     mode: fixed
+  #     requestsPerMinute: 120
+  #     burst: 5
+  maxQueueWaitMs: 120000          # 每次限速排队上限，0 仅受 Agent 和运行时超时约束
+  adaptive:
+    initialRequestsPerMinute: 30
+    minRequestsPerMinute: 5
+    increaseStep: 5
+    decreaseFactor: 0.5
+    recoveryIntervalSec: 30
 
 # ------------------------------------------------------------------------------
 # 6. 静态扫描与 Rust 切片器配置 (staticEngine)

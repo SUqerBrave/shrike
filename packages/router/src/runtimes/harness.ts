@@ -1,6 +1,5 @@
 import type { ProviderConfig } from '@shrike/schema';
 import type {
-  AgentHistoryEntry,
   AgentInputMessage,
   AgentRuntime,
   AgentSession,
@@ -194,14 +193,6 @@ class HarnessSubprocessSession implements AgentSession {
         timestampMs: Date.now(),
       };
     }
-  }
-
-  exportHistory(): readonly AgentHistoryEntry[] {
-    return [];
-  }
-
-  importHistory(_history: readonly AgentHistoryEntry[]): void {
-    // Harness processes do not retain cross-request history.
   }
 
   async cancel(): Promise<void> {

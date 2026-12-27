@@ -325,3 +325,77 @@ describe('cross-process provider slots daemon', () => {
     await broker.close();
   }, 30_000);
 });
+
+test('daemon retains shared rate and feedback after the last tunnel exits', async () => {
+  const dir = makeDaemonDir();
+  const key = join(dir, 'root');
+  const a = new DaemonProviderSlots({ dir, key });
+  const b = new DaemonProviderSlots({ dir, key });
+  const { config } = loadConfig(EXAMPLE_CONFIG);
+  const policy = {
+    mode: 'adaptive' as const, group: 'shared', requestsPerMinute: 60,
+    burst: 2, tokensPerMinute: 10000, adaptive: config.requestLimits.adaptive,
+  };
+  try {
+    const release = await a.acquire('one', 3, undefined, { policy, tokens: 1000 });
+    expect(a.status().state).toBe('attached');
+    release.feedback!({ status: 429, retryAt: Date.now() + 60000 });
+    release(33);
+    const idle = await waitForUnit(dir, u => !u.running && !u.tunnels);
+    expect(idle.units[0]?.rates?.[0]).toMatchObject({ effectiveRpm: 15, rpm: 1, tpm: 33 });
+    const abort = new AbortController();
+    const next = b.acquire('two', 3, abort.signal, { policy, tokens: 50 });
+    await waitForUnit(dir, u => u.pending === 1 && u.running === 0);
+    abort.abort(new Error('cancelled'));
+    await expect(next).rejects.toThrow('cancelled');
+    const after = await waitForUnit(dir, u => u.pending === 0);
+    expect(after.units[0]?.rates?.[0]?.rpm).toBe(1);
+  } finally {
+    await a.close();
+    await b.close();
+  }
+}, 10000);
+
+test('unavailable daemon enforces rate locally and cancels queued requests', async () => {
+  const dir = join(makeDaemonDir(), 'blocked');
+  writeFileSync(dir, 'file');
+  const broker = new DaemonProviderSlots({ dir, key: 'fallback' });
+  const reservation = {
+    policy: { mode: 'fixed' as const, group: 'x', requestsPerMinute: 1, burst: 1,
+      adaptive: loadConfig(EXAMPLE_CONFIG).config.requestLimits.adaptive },
+    tokens: 1,
+  };
+  try {
+    (await broker.acquire('a', 2, undefined, reservation))();
+    await expect(broker.acquire('b', 2, AbortSignal.timeout(50), reservation)).rejects.toThrow();
+    expect(broker.status().rates?.[0]).toMatchObject({ rpm: 1, active: 0, waiting: 0 });
+  } finally {
+    await broker.close();
+  }
+});
+
+test('changing a live shared burst wakes an existing daemon queue', async () => {
+  const dir = makeDaemonDir();
+  const key = join(dir, 'live');
+  const a = new DaemonProviderSlots({ dir, key });
+  const b = new DaemonProviderSlots({ dir, key });
+  const { config } = loadConfig(EXAMPLE_CONFIG);
+  const group = 'local_utility';
+  const rule = { mode: 'fixed' as const, requestsPerMinute: 1, burst: 1 };
+  config.requestLimits.rateLimits[group] = rule;
+  const reservation = { policy: { ...rule, group, adaptive: config.requestLimits.adaptive }, tokens: 100 };
+  try {
+    const release = await a.acquire(group, 3, undefined, reservation);
+    const pending = b.acquire(group, 3, undefined, reservation);
+    await waitForUnit(dir, u => u.running === 1 && u.pending === 1);
+    rule.burst = 2;
+    a.configure(config);
+    const finish = await pending;
+    expect((await inspectProviderSlotsDaemon(dir))?.units[0]?.running).toBe(2);
+    release();
+    finish();
+  } finally {
+    await a.close();
+    await b.close();
+  }
+}, 10000);

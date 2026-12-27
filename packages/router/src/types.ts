@@ -1,3 +1,4 @@
+import type { RetryBudget } from './retry-policy';
 import type {
   BillingKind,
   EffortLevel,
@@ -65,7 +66,7 @@ export type AgentTurnEvent =
   | { readonly type: 'usage'; readonly payload: UsagePayload; readonly timestampMs: number }
   | { readonly type: 'warning'; readonly payload: { message: string }; readonly timestampMs: number }
   | { readonly type: 'done'; readonly payload: { finishReason: string; text: string }; readonly timestampMs: number }
-  | { readonly type: 'error'; readonly payload: { message: string; retryable?: boolean; quotaExhausted?: boolean }; readonly timestampMs: number };
+  | { readonly type: 'error'; readonly payload: { message: string; retryable?: boolean; quotaExhausted?: boolean; queueTimeout?: boolean }; readonly timestampMs: number };
 
 export type AgentInputMessage =
   | { readonly role: 'user'; readonly content: string }
@@ -88,6 +89,7 @@ export type AgentHistoryEntry =
     };
 
 export interface SessionRecoveryContext {
+  readonly budget?: RetryBudget;
   readonly message: string;
   readonly status?: number;
   readonly quotaExhausted: boolean;
@@ -100,23 +102,29 @@ export interface AgentSessionRecovery {
   readonly toRef: string;
 }
 
+export interface SendOptions {
+  retry?: boolean;
+  beforeRequest?: (body: string, outputReserve: number, signal: AbortSignal) => Promise<void>;
+}
+
 export interface AgentSession {
+  readonly perRequestAdmission?: boolean;
   readonly sessionId: string;
   readonly providerId: string;
   readonly modelId: string;
   readonly policyZone: PolicyZone;
   readonly credentialId?: number;
   readonly signal?: AbortSignal;
-  send(input: AgentInputMessage, onResponse?: ResponseObserver): AsyncIterable<AgentTurnEvent>;
+  send(input: AgentInputMessage, onResponse?: ResponseObserver, deadlineMs?: number, options?: SendOptions): AsyncIterable<AgentTurnEvent>;
   exportHistory?(): readonly AgentHistoryEntry[];
   importHistory?(history: readonly AgentHistoryEntry[]): void;
   recover?(context: SessionRecoveryContext): Promise<AgentSessionRecovery | undefined>;
-  restorePrimary?(): Promise<AgentSessionRecovery | undefined>;
+  restorePrimary?(budget?: RetryBudget): Promise<AgentSessionRecovery | undefined>;
   cancel(mode?: 'after_turn' | 'immediate'): Promise<void>;
   close(): Promise<void>;
 }
 
-export type ResponseObserver = (status: number, headers: Headers) => void;
+export type ResponseObserver = (status: number, headers: Headers, quotaExhausted?: boolean) => void;
 
 export interface HealthCheckResult {
   readonly ok: boolean;

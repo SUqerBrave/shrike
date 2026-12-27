@@ -524,6 +524,15 @@ describe('OMP-style @shrike/tui helpers, composer, overlays, and Model Hub', () 
       await ctrl.handleKey({ name: 'right', raw: '' });
       expect(ctrl.state.config.requestLimits.maxInFlightRequests[providerId]).toBe(1);
 
+      const groups = Object.keys(ctrl.state.config.providers).sort();
+      ctrl.state.selectedRequestSettingIdx = 7 + groups.length + 1;
+      await ctrl.handleKey({ name: 'right', raw: '' });
+      await ctrl.handleKey({ name: 'right', raw: '' });
+      await ctrl.handleKey({ name: 'down', raw: '' });
+      await ctrl.handleKey({ name: 'right', raw: '' });
+      expect(ctrl.state.config.requestLimits.rateLimits[groups[0]!]).toMatchObject({
+        mode: 'adaptive', requestsPerMinute: 65,
+      });
       const frame = stripAnsi(renderFrame(ctrl.state, 110, 32));
       expect(frame).toContain('Provider 限流和 retry 由后续请求/恢复决策读取');
       expect(frame).toContain('跨进程协调');
@@ -542,6 +551,7 @@ describe('OMP-style @shrike/tui helpers, composer, overlays, and Model Hub', () 
       });
       expect(saved.sandbox.raceBurst.maxConcurrency).toBe(31);
       expect(saved.requestLimits.maxInFlightRequests[providerId]).toBe(1);
+      expect(saved.requestLimits.rateLimits[groups[0]!]?.requestsPerMinute).toBe(65);
       expect(ctrl.state.configDirty).toBe(false);
     } finally {
       ctrl.dispose();

@@ -1,14 +1,17 @@
 import type { RetryConfig } from '@shrike/schema';
 import {
+  RetryBudget,
   calculateRetryBackoffDelayMs,
   getRetryAfterMsFromHeaders,
   waitForRetry,
-  type AgentInputMessage,
-  type AgentSession,
-  type AgentSessionRecovery,
-  type ToolCallPayload,
-  type UsagePayload,
-} from '@shrike/router';
+} from './retry-policy';
+import type {
+  AgentInputMessage,
+  AgentSession,
+  AgentSessionRecovery,
+  ToolCallPayload,
+  UsagePayload,
+} from './types';
 
 interface RetryPolicy {
   readonly maxRetries: number;
@@ -28,6 +31,7 @@ export interface TurnRecoveryOptions {
   readonly retryMaxWaitMs?: number;
   readonly retryRandom?: () => number;
   readonly retryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
+  readonly deadlineMs?: number;
   readonly wallRemaining?: () => boolean;
   readonly onResponse?: (session: AgentSession, status: number, headers: Headers) => void;
   readonly onUsage?: (session: AgentSession, usage: UsagePayload) => void;
@@ -40,24 +44,34 @@ export interface TurnRecoveryResult {
   readonly toolCalls: ToolCallPayload[];
   readonly error?: string;
   readonly aborted?: boolean;
+  readonly wallClockExceeded?: boolean;
 }
 
 /** Same-model retries, credential rotation, model fallback, and replay safety for one turn. */
 export class TurnRecovery {
   private readonly options: TurnRecoveryOptions;
+  private pendingBudget?: RetryBudget;
 
   constructor(options: TurnRecoveryOptions) {
     this.options = options;
   }
 
   async restorePrimary(): Promise<void> {
-    const recovery = await this.options.session.restorePrimary?.();
+    this.pendingBudget = new RetryBudget(this.options.deadlineMs);
+    const recovery = await this.options.session.restorePrimary?.(this.pendingBudget);
     if (recovery) this.noteRecovery(recovery);
   }
 
   async run(input: AgentInputMessage): Promise<TurnRecoveryResult> {
+    const budget = this.pendingBudget ?? new RetryBudget(this.options.deadlineMs);
+    this.pendingBudget = undefined;
+    const expired = () => !budget.fitsDeadline() || this.options.wallRemaining?.() === false;
+    const timeout = { text: '', toolCalls: [], wallClockExceeded: true, error: 'Agent wall-clock budget exhausted' };
     let retryAttempt = 0;
+    let sent = false;
     for (;;) {
+      if (this.aborted()) return { text: '', toolCalls: [], aborted: true };
+      if (expired()) return timeout;
       let text = '';
       let error: string | undefined;
       let retryable = false;
@@ -73,13 +87,14 @@ export class TurnRecovery {
           status = responseStatus;
           retryAfterMs = getRetryAfterMsFromHeaders(headers);
           this.options.onResponse?.(session, responseStatus, headers);
-        })) {
+        }, budget.deadlineMs, { retry: sent })) {
           if (event.type === 'text_delta') text += event.payload.text;
           else if (event.type === 'tool_call') toolCalls.push(event.payload);
           else if (event.type === 'tool_result') hasServerToolResults = true;
           else if (event.type === 'usage') this.options.onUsage?.(session, event.payload);
           else if (event.type === 'error') {
             error = event.payload.message;
+            if (event.payload.queueTimeout) return { text, toolCalls, error };
             retryable = Boolean(event.payload.retryable);
             quotaExhausted = Boolean(event.payload.quotaExhausted);
           }
@@ -89,11 +104,12 @@ export class TurnRecovery {
         retryable = true;
       }
 
+      sent = true;
       if (this.aborted()) return { text, toolCalls, error, aborted: true };
       if (!error || hasServerToolResults || isNonReplayableInputError(error, status)) {
         return { text, toolCalls, error };
       }
-      if (this.options.wallRemaining && !this.options.wallRemaining()) return { text, toolCalls, error };
+      if (expired()) return timeout;
 
       const policy = this.policy();
       status ??= parseHttpStatus(error);
@@ -108,7 +124,7 @@ export class TurnRecovery {
         retryable &&
         (!quotaExhausted || !policy.pauseOnQuotaExhausted) &&
         retryAttempt < policy.maxRetries;
-      const exceedsWaitCap = policy.maxWaitMs > 0 && delayMs > policy.maxWaitMs;
+      const exceedsWaitCap = budget.exceedsWaitCap(delayMs, policy.maxWaitMs);
       const needsRecovery = !mayRetrySameModel || exceedsWaitCap || quotaExhausted;
 
       if (needsRecovery && session.recover) {
@@ -117,24 +133,28 @@ export class TurnRecovery {
           status,
           quotaExhausted,
           cooldownMs: delayMs,
+          budget,
         });
         if (this.aborted()) return { text, toolCalls, error, aborted: true };
         if (recovery) {
           this.noteRecovery(recovery, retryAttempt + 1);
-          retryAttempt = recovery.kind === 'model' ? 1 : retryAttempt + 1;
+          retryAttempt = recovery.kind === 'model' ? 0 : retryAttempt + 1;
           continue;
         }
       }
 
-      if (exceedsWaitCap) {
+      if (expired()) return timeout;
+      if (budget.exceedsWaitCap(delayMs, policy.maxWaitMs)) {
         return {
           text,
           toolCalls,
-          error: `Retry requires ${Math.ceil(delayMs)}ms wait, exceeds retry.maxWaitMs (${policy.maxWaitMs}ms). Original error: ${error}`,
+          error: `Retry requires ${budget.waitedMs + delayMs}ms cumulative wait, exceeds retry.maxWaitMs (${policy.maxWaitMs}ms). Original error: ${error}`,
         };
       }
 
       if (mayRetrySameModel) {
+        if (!budget.fitsDeadline(delayMs)) return timeout;
+        budget.waitedMs += delayMs;
         retryAttempt += 1;
         this.options.onNotice?.(
           `[retry ${retryAttempt}/${policy.maxRetries}] transient turn error (${error}); retrying${delayMs > 0 ? ` in ${Math.ceil(delayMs)}ms` : ''}`,

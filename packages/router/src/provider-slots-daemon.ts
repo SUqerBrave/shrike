@@ -1,3 +1,6 @@
+import { AdaptiveRateSchema, RateLimitSchema } from '@shrike/schema';
+import { z } from 'zod';
+import { ProviderGovernor, type SlotRelease } from './provider-governor';
 import { randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -30,17 +33,19 @@ import type {
   ProviderSlotsUnitSnapshot,
 } from './provider-slots-protocol';
 
-interface PendingSlot {
-  readonly connection: DaemonConnection;
-  readonly running: Map<number, string>;
-  readonly id: number;
-  readonly lane: string;
-  readonly limit: number;
-}
+const policySchema = RateLimitSchema.extend({ group: z.string().min(1), adaptive: AdaptiveRateSchema });
+const reservationSchema = z.object({
+  policy: policySchema, tokens: z.number().finite().nonnegative(), retry: z.boolean().optional(),
+});
+const feedbackSchema = z.object({
+  status: z.number().int(), retryAt: z.number().optional(), requests: z.number().nonnegative().optional(),
+  requestReset: z.number().optional(), tokens: z.number().nonnegative().optional(), tokenReset: z.number().optional(),
+});
 
 interface TunnelState {
   readonly unit: ProviderSlotsUnit;
-  readonly running: Map<number, string>;
+  readonly running: Map<number, SlotRelease>;
+  readonly pending: Map<number, () => void>;
 }
 
 class DaemonConnection {
@@ -59,8 +64,11 @@ class ProviderSlotsUnit {
   readonly key: string;
   readonly leases = new Set<string>();
   readonly tunnels = new Set<DaemonConnection>();
-  readonly counts = new Map<string, number>();
-  pending: PendingSlot[] = [];
+  readonly governor = new ProviderGovernor(() => {
+    const rates = this.governor.snapshots();
+    if (!rates.length) return;
+    for (const connection of this.tunnels) connection.channel.send({ t: 'rates', rates });
+  });
 
   constructor(
     key: string,
@@ -80,7 +88,7 @@ class ProviderSlotsUnit {
 
   snapshot(): ProviderSlotsUnitSnapshot {
     let running = 0;
-    for (const count of this.counts.values()) running += count;
+    for (const count of this.governor.counts.values()) running += count;
     return {
       id: this.id,
       kind: PROVIDER_SLOTS_KIND,
@@ -89,13 +97,14 @@ class ProviderSlotsUnit {
       leases: this.leases.size,
       tunnels: this.tunnels.size,
       running,
-      pending: this.pending.length,
-      lanes: Object.fromEntries(this.counts),
+      pending: this.governor.waiting,
+      rates: this.governor.snapshots(),
+      lanes: Object.fromEntries(this.governor.counts),
     };
   }
 
   attach(connection: DaemonConnection): ProviderSlotsUnitSnapshot {
-    const state: TunnelState = { unit: this, running: new Map() };
+    const state: TunnelState = { unit: this, running: new Map(), pending: new Map() };
     connection.tunnel = state;
     this.tunnels.add(connection);
     return this.snapshot();
@@ -105,85 +114,55 @@ class ProviderSlotsUnit {
     const state = connection.tunnel;
     if (!state || state.unit !== this) return;
     const message = parseJsonRecord(line);
-    if (!message || typeof message.id !== 'number') return;
+    if (!message) return;
+    if (message.t === 'configure' && typeof message.provider === 'string' && typeof message.limit === 'number') {
+      const policy = policySchema.optional().safeParse(message.policy);
+      if (policy.success) this.governor.configure(this.key + ':' + message.provider, message.limit, policy.data);
+      return;
+    }
+    if (typeof message.id !== 'number') return;
     const id = message.id;
     if (message.t === 'release') {
-      const lane = state.running.get(id);
-      if (lane === undefined) {
-        this.pending = this.pending.filter((request) => request.connection !== connection || request.id !== id);
-        return;
-      }
+      state.pending.get(id)?.();
+      state.pending.delete(id);
+      state.running.get(id)?.(typeof message.actualTokens === 'number' ? message.actualTokens : undefined);
       state.running.delete(id);
-      this.decrement(lane);
-      this.grant();
       return;
     }
-
-    const provider = typeof message.provider === 'string' && message.provider ? message.provider : undefined;
-    const lane = typeof message.lane === 'string' && message.lane
-      ? message.lane
-      : provider
-        ? `${this.key}:${provider}`
-        : undefined;
-    if (!lane) return;
-
-    if (message.t === 'adopt') {
-      const existing = state.running.get(id);
-      if (existing === lane) return;
-      if (existing !== undefined) this.decrement(existing);
-      state.running.set(id, lane);
-      this.counts.set(lane, (this.counts.get(lane) ?? 0) + 1);
+    if (message.t === 'feedback') {
+      const feedback = feedbackSchema.safeParse(message.feedback);
+      if (feedback.success) state.running.get(id)?.feedback?.(feedback.data);
       return;
     }
-
-    if (
-      message.t === 'acquire' &&
-      typeof message.limit === 'number' &&
-      Number.isFinite(message.limit) &&
-      message.limit >= 1
-    ) {
-      this.pending.push({
-        connection,
-        running: state.running,
-        id,
-        lane,
-        limit: Math.max(1, Math.floor(message.limit)),
-      });
-      this.grant();
+    if (state.running.has(id) || state.pending.has(id) || typeof message.provider !== 'string') return;
+    const adopt = message.t === 'adopt';
+    if (!adopt && message.t !== 'acquire') return;
+    const limit = adopt ? 1 : message.limit;
+    if (typeof limit !== 'number' || !Number.isFinite(limit) || limit < 1) return;
+    const reservation = reservationSchema.optional().safeParse(message.reservation);
+    if (!reservation.success) {
+      connection.channel.destroy();
+      return;
     }
+    const lane = typeof message.lane === 'string' && message.lane ? message.lane : this.key + ':' + message.provider;
+    const cancel = this.governor.enqueue(lane, Math.floor(limit), reservation.data, release => {
+      state.pending.delete(id);
+      state.running.set(id, release);
+      if (!adopt) connection.channel.send({ t: 'granted', id });
+    }, adopt);
+    if (!state.running.has(id)) state.pending.set(id, cancel);
   }
 
   disconnect(connection: DaemonConnection): void {
     const state = connection.tunnel;
     if (!state || state.unit !== this) return;
-    for (const lane of state.running.values()) this.decrement(lane);
-    state.running.clear();
-    connection.tunnel = undefined;
     this.tunnels.delete(connection);
-    this.pending = this.pending.filter((request) => request.connection !== connection);
-    this.grant();
+    for (const cancel of state.pending.values()) cancel();
+    for (const release of state.running.values()) release();
+    connection.tunnel = undefined;
     this.server.removeUnitIfIdle(this);
   }
 
-  private decrement(lane: string): void {
-    const count = (this.counts.get(lane) ?? 1) - 1;
-    if (count > 0) this.counts.set(lane, count);
-    else this.counts.delete(lane);
-  }
-
-  private grant(): void {
-    const pending: PendingSlot[] = [];
-    for (const request of this.pending) {
-      if ((this.counts.get(request.lane) ?? 0) >= request.limit) {
-        pending.push(request);
-        continue;
-      }
-      request.running.set(request.id, request.lane);
-      this.counts.set(request.lane, (this.counts.get(request.lane) ?? 0) + 1);
-      request.connection.channel.send({ t: 'granted', id: request.id });
-    }
-    this.pending = pending;
-  }
 }
 
 export class ProviderSlotsDaemon {
@@ -311,6 +290,7 @@ export class ProviderSlotsDaemon {
   }
 
   private dispatch(connection: DaemonConnection, request: DaemonOp): unknown {
+    for (const unit of this.units.values()) this.removeUnitIfIdle(unit);
     switch (request.op) {
       case 'ping':
         return { pid: process.pid, build: SHRIKE_DAEMON_BUILD };
@@ -369,7 +349,7 @@ export class ProviderSlotsDaemon {
   }
 
   removeUnitIfIdle(unit: ProviderSlotsUnit): void {
-    if (unit.tunnels.size > 0 || unit.leases.size > 0 || unit.pending.length > 0) return;
+    if (unit.tunnels.size > 0 || unit.leases.size > 0 || unit.governor.waiting > 0 || unit.governor.retainUntil > Date.now()) return;
     if (this.units.get(unit.id) === unit) this.units.delete(unit.id);
   }
 
@@ -381,12 +361,15 @@ export class ProviderSlotsDaemon {
 
   private scheduleIdleExit(): void {
     if (this.closing || this.idleTimer || this.connections.size > 0) return;
-    const graceMs = daemonIdleExitGraceMs();
+    let graceMs = daemonIdleExitGraceMs();
+    for (const unit of this.units.values()) {
+      graceMs = Math.max(graceMs, unit.governor.retainUntil - Date.now());
+    }
     if (!Number.isFinite(graceMs)) return;
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined;
       if (this.connections.size === 0) void this.shutdown();
-    }, Math.max(1, graceMs));
+    }, Math.min(2147483647, Math.max(1, graceMs)));
   }
 
   shutdown(): Promise<void> {

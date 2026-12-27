@@ -101,7 +101,8 @@ export async function launchTui(opts: LaunchTuiOptions = {}): Promise<number> {
     process.on('SIGTERM', onSigint);
 
     timer = setInterval(() => {
-      if (controller && (controller.state.auditRunning || controller.state.benchRunning)) {
+      if (controller && (controller.state.auditRunning || controller.state.benchRunning ||
+          (controller.state.overlay === 'models' && controller.state.modelHubTab === 'requests'))) {
         controller.advanceTick();
       }
     }, 250);

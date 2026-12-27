@@ -1,3 +1,4 @@
+import { providerSettings } from './request-settings';
 import { basename } from 'node:path';
 import {
   CONFIG_PROFILES,
@@ -407,17 +408,15 @@ function renderModelHubOverlay(state: TuiState, width: number, maxH: number): st
       ['配额耗尽时暂停', state.config.retry.pauseOnQuotaExhausted ? 'ON' : 'OFF', 'retry.pauseOnQuotaExhausted'],
       ['Retry 最长等待', state.config.retry.maxWaitMs === 0 ? '不限' : `${state.config.retry.maxWaitMs}ms`, 'retry.maxWaitMs'],
       ['PoC 并发发包上限', String(state.config.sandbox.raceBurst.maxConcurrency), 'sandbox.raceBurst.maxConcurrency'],
-      ...[...new Set([
-        ...Object.keys(state.config.providers),
-        ...Object.keys(state.config.requestLimits.maxInFlightRequests),
-      ])].sort().map((providerId) => [
-        `${providerId} 在途请求`,
-        String(state.config.requestLimits.maxInFlightRequests[providerId] ?? '∞'),
-        `requestLimits.maxInFlightRequests.${providerId}`,
-      ] as const),
+      ...providerSettings(state.config).map(row => [row.label, row.value, row.path] as const),
     ] as const;
     const maxBody = Math.max(8, maxH - 2);
-    const settingPageSize = Math.max(4, maxBody - 14);
+    const coordination = getProcessProviderSlotStatus(resolveCoordinationRoot(state.configPath));
+    const rates = coordination.rates ?? [];
+    const selectedPath = settings[state.selectedRequestSettingIdx]?.[2];
+    const rate = rates.find(r => selectedPath?.startsWith('requestLimits.rateLimits.' + r.group + '.'))
+      ?? rates.find(r => r.waiting > 0) ?? rates[0];
+    const settingPageSize = Math.max(3, maxBody - 14 - (rate ? 2 : 0));
     const settingStart = Math.max(
       0,
       Math.min(
@@ -437,7 +436,6 @@ function renderModelHubOverlay(state: TuiState, width: number, maxH: number): st
     }
     lines.push(style.yellow('  Agent/PoC 上限下次审计生效；Provider 限流和 retry 由后续请求/恢复决策读取。'));
     if (state.statusNotice) lines.push(`  ${style.yellow(state.statusNotice)}`);
-    const coordination = getProcessProviderSlotStatus(resolveCoordinationRoot(state.configPath));
     const coordinationLabel =
       coordination.state === 'disabled'
         ? `仅本进程（${coordination.detail ?? '已禁用'}）`
@@ -450,6 +448,15 @@ function renderModelHubOverlay(state: TuiState, width: number, maxH: number): st
               : 'daemon 按需连接 · 当前空闲';
     lines.push(style.dim(`  跨进程协调  ${coordinationLabel}`));
 
+    if (rate) {
+      const rule = state.config.requestLimits.rateLimits[rate.group];
+      const cooldown = Math.max(0, Math.ceil((rate.blockedUntil - Date.now()) / 1000));
+      const last = rate.last429 ? Math.floor((Date.now() - rate.last429) / 1000) + 's 前' : '—';
+      lines.push(
+        style.cyan(`  ${rate.group}  在途 ${rate.active}  等待 ${rate.waiting}  RPM ${rate.rpm}/${rate.effectiveRpm} (上限 ${rule?.requestsPerMinute ?? '—'})  TPM ${rate.tpm}/${rule?.tokensPerMinute ?? '∞'}`),
+        style.dim(`  排队 P50/P95 ${rate.p50}/${rate.p95}ms · 429 ${rate.limited} (最近 ${last}) · 重试 ${rate.retries} · 冷却 ${cooldown}s`),
+      );
+    }
     const workers = state.agents.filter((agent) => agent.parentId !== null);
     const running = state.auditRunning ? workers.filter((agent) => agent.status === 'running').length : 0;
     const waiting = state.auditRunning ? workers.filter((agent) => agent.status === 'waiting').length : 0;

@@ -1,3 +1,4 @@
+import { rateFeedback, type RatePolicy, type SlotRelease } from './provider-governor';
 import type { ProviderConfig } from '@shrike/schema';
 import type {
   AgentInputMessage,
@@ -5,9 +6,10 @@ import type {
   AgentSessionRecovery,
   AgentTurnEvent,
   SessionRecoveryContext,
-  SessionSpec,
+  ResponseObserver,
+  SendOptions,
 } from './types';
-import type { ResponseObserver } from './types';
+import type { RetryBudget } from './retry-policy';
 import { ProviderRequestLimiter } from './request-limiter';
 import type { ProviderSlotBroker } from './provider-slots-protocol';
 
@@ -23,8 +25,13 @@ interface ManagedSessionOptions {
   readonly target: RecoveryModelTarget;
   readonly targetIndex: number;
   readonly candidates: readonly RecoveryModelTarget[];
-  readonly spawnTarget: (target: RecoveryModelTarget, credentialId?: number) => Promise<AgentSession>;
+  readonly spawnTarget: (target: RecoveryModelTarget, credentialId?: number, budget?: RetryBudget) => Promise<AgentSession>;
   readonly listCredentialIds: (providerId: string) => readonly number[];
+  readonly getRatePolicy?: (provider: string) => RatePolicy | undefined;
+  readonly getMaxQueueWait?: () => number;
+  readonly countInputTokens?: (model: string, serializedBody: string) => number;
+  readonly outputReserve?: number;
+  readonly systemPrompt?: string;
   readonly getRequestLimit: (providerId: string) => number | undefined;
   readonly getCooldown: (ref: string) => number | undefined;
   readonly noteCooldown: (ref: string, until: number) => void;
@@ -45,8 +52,9 @@ export class ManagedAgentSession implements AgentSession {
   private currentTargetIndex: number;
   private currentCredentialId?: number;
   private readonly usedCredentialIds = new Set<number>();
-  private sendCount = 0;
+  private hasCompletedTurn = false;
   private closed = false;
+  private previousUsage?: { size: number; input: number };
 
   constructor(options: ManagedSessionOptions) {
     this.options = options;
@@ -75,8 +83,7 @@ export class ManagedAgentSession implements AgentSession {
     return this.currentCredentialId;
   }
 
-  async *send(input: AgentInputMessage, onResponse?: ResponseObserver): AsyncIterable<AgentTurnEvent> {
-    this.sendCount += 1;
+  async *send(input: AgentInputMessage, onResponse?: ResponseObserver, deadlineMs = Infinity, options?: SendOptions): AsyncIterable<AgentTurnEvent> {
     if (this.closed || this.signal.aborted) {
       yield this.abortEvent();
       return;
@@ -84,36 +91,100 @@ export class ManagedAgentSession implements AgentSession {
 
     const session = this.current;
     const target = this.currentTarget;
-    const requestLimit = this.options.getRequestLimit(target.providerId);
-    let releaseLocal: (() => void) | undefined;
-    let releaseShared: (() => void) | undefined;
-    try {
-      releaseLocal = await this.options.limiter.acquire(
-        target.providerId,
-        requestLimit,
-        this.signal,
-      );
-      if (requestLimit !== undefined && this.options.slotBroker) {
-        releaseShared = await this.options.slotBroker.acquire(
-          target.providerId,
-          requestLimit,
-          this.signal,
-        );
+    const provider = target.providerId;
+    const policy = this.options.getRatePolicy?.(provider);
+    const requestLimit = this.options.getRequestLimit(provider);
+    let release: SlotRelease | undefined;
+    let actual: number | undefined;
+    let size = 0;
+    let attempt = 0;
+    let queueTimeout = false;
+    const acquire = async (body: string, reserve: number, runtimeSignal?: AbortSignal) => {
+      release?.(actual);
+      release = undefined;
+      actual = undefined;
+      const maxWait = policy ? this.options.getMaxQueueWait?.() : undefined;
+      const queueEnd = maxWait ? Date.now() + maxWait : Infinity;
+      const end = Math.min(deadlineMs, queueEnd);
+      const signals = [this.signal];
+      if (runtimeSignal) signals.push(runtimeSignal);
+      if (Number.isFinite(end)) signals.push(AbortSignal.timeout(Math.max(0, Math.ceil(end - Date.now()))));
+      const signal = AbortSignal.any(signals);
+      try {
+        signal.throwIfAborted();
+        if (policy) {
+          size = Buffer.byteLength(body);
+          const prior = this.previousUsage;
+          const fallback = prior && size >= prior.size
+            ? prior.input + Math.ceil((size - prior.size) / 3)
+            : Math.ceil(size / 3);
+          const measured = this.options.countInputTokens?.(target.ref, body);
+          const estimated = measured !== undefined && Number.isSafeInteger(measured) && measured >= 0 ? measured : fallback;
+          const reservation = { policy, tokens: estimated + reserve, retry: Boolean(options?.retry || attempt > 0) };
+          attempt++;
+          const broker = this.options.slotBroker ?? this.options.limiter.governor;
+          release = await broker.acquire(provider, requestLimit ?? Number.MAX_SAFE_INTEGER, signal, reservation);
+        } else {
+          const local = await this.options.limiter.acquire(provider, requestLimit, signal);
+          release = local;
+          if (requestLimit !== undefined && this.options.slotBroker) {
+            const shared = await this.options.slotBroker.acquire(provider, requestLimit, signal);
+            release = () => { shared(); local(); };
+          }
+        }
+        signal.throwIfAborted();
+        if (Date.now() >= end) throw new Error('Agent wall-clock deadline reached');
+      } catch (error) {
+        if (queueEnd < deadlineMs && Date.now() >= queueEnd) {
+          queueTimeout = true;
+          throw new Error('Provider queue timeout: ' + provider);
+        }
+        throw error;
       }
-      for await (const event of session.send(input, onResponse)) yield event;
+    };
+    const observe: ResponseObserver = (status, headers, quotaExhausted) => {
+      if (policy && !quotaExhausted) release?.feedback?.(rateFeedback(status, headers));
+      onResponse?.(status, headers);
+    };
+    try {
+      const perRequest = policy && session.perRequestAdmission;
+      if (!perRequest) {
+        const body = policy ? JSON.stringify([this.options.systemPrompt, input]) : '';
+        await acquire(body, this.options.outputReserve ?? 4096);
+      }
+      let failed = false;
+      for await (const event of session.send(input, observe, deadlineMs, perRequest ? { beforeRequest: acquire } : undefined)) {
+        if (event.type === 'error') {
+          failed = true;
+          if (queueTimeout) {
+            yield { ...event, payload: { ...event.payload, retryable: false, queueTimeout } };
+            continue;
+          }
+        }
+        if (policy && event.type === 'usage') {
+          const usage = event.payload;
+          const inputTokens = usage.inputTokens + (target.provider.adapter === 'anthropic'
+            ? (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0) : 0);
+          if (inputTokens > 0) {
+            this.previousUsage = { size, input: inputTokens };
+            actual = inputTokens + usage.outputTokens;
+          }
+        }
+        yield event;
+      }
+      if (!failed) this.hasCompletedTurn = true;
     } catch (error) {
       if (this.signal.aborted || this.closed) {
         yield this.abortEvent();
       } else {
         yield {
           type: 'error',
-          payload: { message: error instanceof Error ? error.message : String(error), retryable: true },
+          payload: { message: error instanceof Error ? error.message : String(error), retryable: !queueTimeout, queueTimeout },
           timestampMs: Date.now(),
         };
       }
     } finally {
-      releaseShared?.();
-      releaseLocal?.();
+      release?.(actual);
     }
   }
 
@@ -130,7 +201,7 @@ export class ManagedAgentSession implements AgentSession {
       }
       for (const credentialId of credentialIds) {
         if (this.usedCredentialIds.has(credentialId)) continue;
-        const next = await this.trySpawn(this.currentTarget, credentialId);
+        const next = await this.trySpawn(this.currentTarget, credentialId, context.budget);
         if (!next) continue;
         await this.activate(next, this.currentTarget, this.currentTargetIndex, credentialId, true);
         return { kind: 'credential', fromRef, toRef: fromRef };
@@ -140,7 +211,8 @@ export class ManagedAgentSession implements AgentSession {
     this.options.noteCooldown(fromRef, Date.now() + Math.max(1000, context.cooldownMs));
     for (let index = this.currentTargetIndex + 1; index < this.options.candidates.length; index++) {
       const target = this.options.candidates[index]!;
-      const next = await this.trySpawn(target);
+      if ((this.options.getCooldown(target.ref) ?? 0) > Date.now()) continue;
+      const next = await this.trySpawn(target, undefined, context.budget);
       if (!next) continue;
       await this.activate(next, target, index, next.credentialId);
       return { kind: 'model', fromRef, toRef: target.ref };
@@ -148,24 +220,28 @@ export class ManagedAgentSession implements AgentSession {
     return undefined;
   }
 
-  async restorePrimary(): Promise<AgentSessionRecovery | undefined> {
+  async restorePrimary(budget?: RetryBudget): Promise<AgentSessionRecovery | undefined> {
     if (this.closed || this.signal.aborted || this.currentTargetIndex === 0) return undefined;
     const primary = this.options.candidates[0]!;
     const cooldown = this.options.getCooldown(primary.ref);
     if (cooldown === undefined || cooldown > Date.now()) return undefined;
-    const next = await this.trySpawn(primary);
+    const next = await this.trySpawn(primary, undefined, budget);
     if (!next) return undefined;
     const fromRef = this.currentTarget.ref;
     await this.activate(next, primary, 0, next.credentialId);
     return { kind: 'model', fromRef, toRef: primary.ref };
   }
 
-  private async trySpawn(target: RecoveryModelTarget, credentialId?: number): Promise<AgentSession | undefined> {
+  private async trySpawn(
+    target: RecoveryModelTarget,
+    credentialId?: number,
+    budget?: RetryBudget,
+  ): Promise<AgentSession | undefined> {
     const history = this.current.exportHistory?.();
-    if (history === undefined && this.sendCount > 1) return undefined;
+    if (history === undefined && this.hasCompletedTurn) return undefined;
     let next: AgentSession;
     try {
-      next = await this.options.spawnTarget(target, credentialId);
+      next = await this.options.spawnTarget(target, credentialId, budget);
     } catch {
       return undefined;
     }
@@ -187,6 +263,7 @@ export class ManagedAgentSession implements AgentSession {
     preserveCredentialHistory = false,
   ): Promise<void> {
     const previous = this.current;
+    this.previousUsage = undefined;
     this.current = next;
     this.currentTarget = target;
     this.currentTargetIndex = targetIndex;

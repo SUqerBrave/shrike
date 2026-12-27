@@ -15,6 +15,7 @@ import type {
   AgentTurnEvent,
   HealthCheckResult,
   ResponseObserver,
+  SendOptions,
   SessionSpec,
   ToolCallPayload,
 } from '../types';
@@ -183,6 +184,7 @@ export class OpenAICompatRuntime implements AgentRuntime {
 }
 
 class OpenAICompatSession implements AgentSession {
+  readonly perRequestAdmission = true;
   readonly sessionId: string;
   readonly providerId: string;
   readonly modelId: string;
@@ -267,7 +269,7 @@ class OpenAICompatSession implements AgentSession {
     this.history.push(input);
   }
 
-  async *send(input: AgentInputMessage, onResponse?: ResponseObserver): AsyncIterable<AgentTurnEvent> {
+  async *send(input: AgentInputMessage, onResponse?: ResponseObserver, _deadlineMs?: number, options?: SendOptions): AsyncIterable<AgentTurnEvent> {
     const prevMsgLen = this.messages.length;
     const prevHistoryLen = this.history.length;
     this.appendInput(input);
@@ -281,12 +283,16 @@ class OpenAICompatSession implements AgentSession {
 
     try {
       const events: AgentTurnEvent[] = [];
+      const streamController = new AbortController();
       try {
-        for await (const ev of this.executeRequest(true, controller.signal, started, onResponse)) {
+        for await (const ev of this.executeRequest(true, AbortSignal.any([controller.signal, streamController.signal]), started, onResponse, options)) {
           events.push(ev);
         }
       } catch (streamErr) {
-        if (this.caps.disableStreamingFallback && !controller.signal.aborted) {
+        streamController.abort();
+        const admissionBlocked = options?.beforeRequest && streamErr instanceof Error &&
+          /^(HTTP (?:429|503)|Provider queue timeout|Agent wall-clock)/.test(streamErr.message);
+        if (this.caps.disableStreamingFallback && !controller.signal.aborted && !admissionBlocked) {
           yield {
             type: 'warning',
             payload: {
@@ -295,7 +301,7 @@ class OpenAICompatSession implements AgentSession {
             timestampMs: Date.now(),
           };
           events.length = 0;
-          for await (const ev of this.executeRequest(false, controller.signal, started, onResponse)) {
+          for await (const ev of this.executeRequest(false, controller.signal, started, onResponse, options)) {
             events.push(ev);
           }
         } else {
@@ -303,6 +309,10 @@ class OpenAICompatSession implements AgentSession {
         }
       }
       for (const ev of events) {
+        if (ev.type === 'error') {
+          this.messages.length = prevMsgLen;
+          this.history.length = prevHistoryLen;
+        }
         yield ev;
       }
     } catch (err) {
@@ -353,6 +363,7 @@ class OpenAICompatSession implements AgentSession {
     parentSignal: AbortSignal,
     startedMs: number,
     onResponse?: ResponseObserver,
+    options?: SendOptions,
   ): AsyncIterable<AgentTurnEvent> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -361,17 +372,19 @@ class OpenAICompatSession implements AgentSession {
       headers.Authorization = `Bearer ${this.apiKey}`;
     }
 
+    const body = JSON.stringify(this.buildPayload(stream));
+    await options?.beforeRequest?.(body, this.spec.maxOutputTokens ?? 4096, parentSignal);
     const res = await fetch(`${this.baseUrl}/chat/completions`, {
       method: 'POST',
       headers,
-      body: JSON.stringify(this.buildPayload(stream)),
+      body,
       signal: parentSignal,
     });
-    onResponse?.(res.status, res.headers);
-
     if (!res.ok) {
       const errText = await res.text();
-      if (isQuotaError(res.status, errText)) {
+      const quotaExhausted = isQuotaError(res.status, errText);
+      onResponse?.(res.status, res.headers, quotaExhausted);
+      if (quotaExhausted) {
         yield {
           type: 'error',
           payload: { message: `HTTP ${res.status}: ${errText}`, retryable: false, quotaExhausted: true },
@@ -382,6 +395,7 @@ class OpenAICompatSession implements AgentSession {
       throw new Error(`HTTP ${res.status}: ${errText}`);
     }
 
+    onResponse?.(res.status, res.headers);
     let text = '';
     let finishReason = 'stop';
     let usagePrompt = 0;

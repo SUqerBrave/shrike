@@ -1,3 +1,4 @@
+import { providerSettings } from './request-settings';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -23,6 +24,8 @@ import {
   loadConfigFromYamlString,
   maskSecret,
   registerLoggedInProviderInConfig,
+  refreshProcessProviderRates,
+  updateProcessProviderLimits,
   resolveCoordinationRoot,
   resolveProviderAuth,
   saveConfig,
@@ -699,6 +702,9 @@ export class TuiController {
 
   advanceTick(): void {
     this.state.tick += 1;
+    if (this.state.overlay === 'models' && this.state.modelHubTab === 'requests' && this.state.tick % 4 === 0) {
+      refreshProcessProviderRates(resolveCoordinationRoot(this.state.configPath));
+    }
     this.notify();
   }
 
@@ -756,18 +762,10 @@ export class TuiController {
         value = String(next.sandbox.raceBurst.maxConcurrency);
         break;
       default: {
-        const providerIds = [...new Set([
-          ...Object.keys(next.providers),
-          ...Object.keys(next.requestLimits.maxInFlightRequests),
-        ])].sort();
-        const providerId = providerIds[this.state.selectedRequestSettingIdx - 7]!;
-        const limits = next.requestLimits.maxInFlightRequests;
-        const current = limits[providerId];
-        if (direction > 0) limits[providerId] = (current ?? 0) + 1;
-        else if (current === 1) delete limits[providerId];
-        else if (current !== undefined) limits[providerId] = current - 1;
-        label = `${providerId} 在途请求`;
-        value = String(limits[providerId] ?? '∞');
+        const index = this.state.selectedRequestSettingIdx - 7;
+        providerSettings(next)[index]!.adjust(direction);
+        ({ label, value } = providerSettings(next)[index]!);
+        updateProcessProviderLimits(resolveCoordinationRoot(this.state.configPath), next);
         break;
       }
     }
@@ -1786,10 +1784,7 @@ export class TuiController {
     if (this.state.modelHubTab === 'requests') {
       if (key.name === 'up' || key.name === 'down') {
         const delta = key.name === 'up' ? -1 : 1;
-        const count = 7 + new Set([
-          ...Object.keys(this.state.config.providers),
-          ...Object.keys(this.state.config.requestLimits.maxInFlightRequests),
-        ]).size;
+        const count = 7 + providerSettings(this.state.config).length;
         this.state.selectedRequestSettingIdx = (this.state.selectedRequestSettingIdx + delta + count) % count;
       } else if (key.name === 'left' || key.name === 'right') {
         this.adjustRequestSetting(key.name === 'left' ? -1 : 1);

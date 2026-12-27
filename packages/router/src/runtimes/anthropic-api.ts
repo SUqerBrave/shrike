@@ -8,6 +8,7 @@ import type {
   AgentTurnEvent,
   HealthCheckResult,
   ResponseObserver,
+  SendOptions,
   SessionSpec,
   ToolCallPayload,
 } from '../types';
@@ -132,6 +133,7 @@ export class AnthropicApiRuntime implements AgentRuntime {
 }
 
 class AnthropicApiSession implements AgentSession {
+  readonly perRequestAdmission = true;
   readonly sessionId: string;
   readonly providerId: string;
   readonly modelId: string;
@@ -195,7 +197,7 @@ class AnthropicApiSession implements AgentSession {
     this.history.push(input);
   }
 
-  async *send(input: AgentInputMessage, onResponse?: ResponseObserver): AsyncIterable<AgentTurnEvent> {
+  async *send(input: AgentInputMessage, onResponse?: ResponseObserver, _deadlineMs?: number, options?: SendOptions): AsyncIterable<AgentTurnEvent> {
     const prevMsgLen = this.messages.length;
     const prevHistoryLen = this.history.length;
     this.appendInput(input);
@@ -225,6 +227,8 @@ class AnthropicApiSession implements AgentSession {
     }
 
     try {
+      const body = JSON.stringify(payload);
+      await options?.beforeRequest?.(body, this.spec.maxOutputTokens ?? 4096, controller.signal);
       const res = await fetch(`${baseUrl}/v1/messages`, {
         method: 'POST',
         headers: {
@@ -232,21 +236,22 @@ class AnthropicApiSession implements AgentSession {
           'x-api-key': this.apiKey,
           'anthropic-version': '2023-06-01',
         },
-        body: JSON.stringify(payload),
+        body,
         signal: controller.signal,
       });
-      onResponse?.(res.status, res.headers);
-
+      if (res.ok) onResponse?.(res.status, res.headers);
       if (!res.ok) {
         this.messages.length = prevMsgLen;
         this.history.length = prevHistoryLen;
         const errText = await res.text();
+        const quotaExhausted = res.status === 402 || /credit balance|quota/i.test(errText);
+        onResponse?.(res.status, res.headers, quotaExhausted);
         yield {
           type: 'error',
           payload: {
             message: `HTTP ${res.status}: ${errText}`,
             retryable: res.status === 429 || res.status >= 500,
-            quotaExhausted: res.status === 402 || /credit balance|quota/i.test(errText),
+            quotaExhausted,
           },
           timestampMs: Date.now(),
         };

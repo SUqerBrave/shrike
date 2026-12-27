@@ -1,3 +1,4 @@
+import type { RateFeedback, RatePolicy, RateSnapshot, Reservation, SlotRelease } from './provider-governor';
 import { PROVIDER_SLOTS_KIND } from './daemon-paths';
 
 export interface DaemonHello {
@@ -53,6 +54,7 @@ export interface ProviderSlotsUnitSnapshot {
   readonly tunnels: number;
   readonly running: number;
   readonly pending: number;
+  readonly rates?: RateSnapshot[];
   readonly lanes: Readonly<Record<string, number>>;
 }
 
@@ -71,13 +73,16 @@ export interface ProviderSlotsListResult {
  * derives `<config root>:<provider>`; if present it names the shared lane.
  */
 export type ProviderSlotsUp =
-  | { readonly t: 'acquire'; readonly id: number; readonly provider: string; readonly lane?: string; readonly limit: number }
-  | { readonly t: 'adopt'; readonly id: number; readonly provider: string; readonly lane?: string }
-  | { readonly t: 'release'; readonly id: number };
+  | { readonly t: 'acquire'; readonly id: number; readonly provider: string; readonly lane?: string; readonly limit: number; readonly reservation?: Reservation }
+  | { readonly t: 'adopt'; readonly id: number; readonly provider: string; readonly lane?: string; readonly reservation?: Reservation }
+  | { readonly t: 'feedback'; readonly id: number; readonly feedback: RateFeedback }
+  | { readonly t: 'configure'; readonly provider: string; readonly limit: number; readonly policy?: RatePolicy }
+  | { readonly t: 'release'; readonly id: number; readonly actualTokens?: number };
 
-export type ProviderSlotsDown = { readonly t: 'granted'; readonly id: number };
+export type ProviderSlotsDown = { readonly t: 'rates'; readonly rates: RateSnapshot[] } | { readonly t: 'granted'; readonly id: number };
 
 export interface ProviderSlotBrokerStatus {
+  readonly rates?: RateSnapshot[];
   readonly state: 'idle' | 'attaching' | 'attached' | 'unavailable' | 'disabled';
   readonly daemonPid?: number;
   readonly active?: number;
@@ -88,7 +93,7 @@ export interface ProviderSlotBrokerStatus {
 
 /** Cross-process slot broker; unreachable coordination must be best-effort and never block dispatch. */
 export interface ProviderSlotBroker {
-  acquire(provider: string, limit: number, signal?: AbortSignal): Promise<() => void>;
+  acquire(provider: string, limit: number, signal?: AbortSignal, reservation?: Reservation): Promise<SlotRelease>;
   status?(): ProviderSlotBrokerStatus;
   close?(): Promise<void>;
 }

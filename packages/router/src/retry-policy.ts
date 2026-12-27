@@ -1,5 +1,20 @@
 import { scheduler } from 'node:timers/promises';
 
+/** Shared across all models and credentials in one recovery operation. */
+export class RetryBudget {
+  waitedMs = 0;
+
+  constructor(readonly deadlineMs = Infinity) {}
+
+  fitsDeadline(delayMs = 0): boolean {
+    return Date.now() + delayMs < this.deadlineMs;
+  }
+
+  exceedsWaitCap(delayMs: number, maxWaitMs: number): boolean {
+    return maxWaitMs > 0 && this.waitedMs + delayMs > maxWaitMs;
+  }
+}
+
 function parseRetryAfterMsHeader(value: string | null): number | undefined {
   if (!value) return undefined;
   const ms = Number(value.trim());

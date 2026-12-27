@@ -1,3 +1,6 @@
+import type { ShrikeConfig } from '@shrike/schema';
+import { ProviderGovernor, ratePolicy, type Reservation, type RateSnapshot, type SlotRelease } from './provider-governor';
+import { processProviderRequestLimiter } from './request-limiter';
 import { randomUUID } from 'node:crypto';
 import { spawn as spawnChild } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
@@ -353,7 +356,11 @@ async function openTunnel(
 interface SlotRequest {
   readonly provider: string;
   readonly lane: string;
-  readonly limit: number;
+  limit: number;
+  reservation?: Reservation;
+  local?: SlotRelease;
+  cancel?: () => void;
+  dispatch?: () => void;
   running: boolean;
   grant?: () => void;
   fail?: (error: unknown) => void;
@@ -387,6 +394,20 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
   private nextId = 0;
   private lastError?: string;
   private closed = false;
+  private readonly fallback = new ProviderGovernor();
+  private inspecting = false;
+
+  async refreshRates(): Promise<void> {
+    if (this.inspecting || this.closed || this.retryAt > Date.now()) return;
+    this.inspecting = true;
+    try {
+      const daemon = await inspectProviderSlotsDaemon(this.dir);
+      this.rates = daemon?.units.find(unit => unit.key === this.key())?.rates ?? [];
+    } finally {
+      this.inspecting = false;
+    }
+  }
+  private rates: RateSnapshot[] = [];
   private readonly requests = new Map<number, SlotRequest>();
 
   constructor(options: DaemonProviderSlotsOptions) {
@@ -402,41 +423,67 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
     if (this.link) {
       return {
         state: 'attached',
+        rates: this.rates,
         daemonPid: this.link.daemonPid,
         active,
         waiting,
       };
     }
     if (this.attaching) return { state: 'attaching', active, waiting };
-    if (this.retryAt > Date.now()) {
+    if (this.retryAt > Date.now() || this.fallback.waiting) {
       return {
         state: 'unavailable',
+        rates: this.fallback.snapshots(),
         active,
         waiting,
         retryAt: this.retryAt,
         detail: this.lastError,
       };
     }
-    return { state: 'idle', active, waiting };
+    return { state: 'idle', active, waiting, rates: this.rates };
   }
 
-  async acquire(provider: string, limit: number, signal?: AbortSignal): Promise<() => void> {
+  configure(config: ShrikeConfig): void {
+    for (const provider of Object.keys(config.providers)) {
+      const policy = ratePolicy(config, provider);
+      const limit = config.requestLimits.maxInFlightRequests[provider] ?? Number.MAX_SAFE_INTEGER;
+      this.link?.tunnel.send({ t: 'configure', provider, policy, limit });
+      this.fallback.configure(this.key() + ':' + provider, limit, policy);
+      for (const request of this.requests.values()) {
+        if (request.provider !== provider || request.running) continue;
+        request.limit = limit;
+        if (request.reservation) request.reservation = policy ? { ...request.reservation, policy } : undefined;
+      }
+    }
+  }
+
+  async acquire(provider: string, limit: number, signal?: AbortSignal, reservation?: Reservation): Promise<SlotRelease> {
     if (this.closed) throw new Error('Provider slot broker is closed');
     signal?.throwIfAborted();
     const normalized = Math.max(1, Math.floor(limit));
     const lane = `${this.key()}:${provider}`;
     const id = ++this.nextId;
-    const request: SlotRequest = { provider, lane, limit: normalized, running: false };
+    const request: SlotRequest = { provider, lane, limit: normalized, running: false, reservation };
     this.requests.set(id, request);
 
-    const release = (): void => {
+    const release: SlotRelease = actualTokens => {
       if (!this.requests.delete(id)) return;
+      request.cancel?.();
+      request.local?.(actualTokens);
       const link = this.link;
       if (!link) return;
-      link.tunnel.send({ t: 'release', id });
-      if (this.requests.size === 0) this.drop(link);
+      link.tunnel.send({ t: 'release', id, actualTokens });
+      if (this.requests.size === 0) {
+        this.rates = this.rates.map(rate => ({ ...rate, active: 0, waiting: 0 }));
+        this.drop(link);
+      }
     };
 
+    release.feedback = feedback => {
+      if (!this.requests.has(id)) return;
+      request.local?.feedback?.(feedback);
+      this.link?.tunnel.send({ t: 'feedback', id, feedback });
+    };
     const { promise, resolve, reject } = Promise.withResolvers<void>();
     request.grant = () => {
       request.grant = undefined;
@@ -453,20 +500,20 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
     const onAbort = (): void => request.fail?.(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
     signal?.addEventListener('abort', onAbort, { once: true });
 
-    void this.attach().then((link) => {
-      if (!request.grant) return;
-      if (link && this.link === link) {
-        link.tunnel.send({
-          t: 'acquire',
-          id,
-          provider,
-          lane,
-          limit: normalized,
-        });
-      } else {
-        request.grant();
-      }
-    });
+    request.dispatch = () => {
+      void this.attach().then(link => {
+        if (!request.grant || request.cancel) return;
+        if (link && this.link === link) {
+          link.tunnel.send({ t: 'acquire', id, provider, lane, limit: request.limit, reservation: request.reservation });
+        } else {
+          request.cancel = this.fallback.enqueue(lane, request.limit, request.reservation, local => {
+            request.local = local;
+            request.grant?.();
+          });
+        }
+      });
+    };
+    request.dispatch();
 
     try {
       await promise;
@@ -484,7 +531,7 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
   private attach(): Promise<SlotsLink | undefined> {
     if (this.link) return Promise.resolve(this.link);
     if (this.attaching) return this.attaching;
-    if (Date.now() < this.retryAt) return Promise.resolve(undefined);
+    if (Date.now() < this.retryAt || this.fallback.waiting > 0) return Promise.resolve(undefined);
     const attaching = this.open()
       .catch((error: unknown) => {
         this.lastError = error instanceof Error ? error.message : String(error);
@@ -494,6 +541,12 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
         this.attaching = undefined;
         if (!link) {
           this.retryAt = Date.now() + this.retryMs;
+          for (const request of this.requests.values()) {
+            if (!request.running || request.local) continue;
+            this.fallback.enqueue(request.lane, request.limit, request.reservation, release => {
+              request.local = release;
+            }, true);
+          }
         } else if (this.requests.size === 0) {
           this.drop(link);
         }
@@ -541,6 +594,10 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
       tunnel.onLine((line) => {
         if (this.link !== link) return;
         const message = parseJsonRecord(line);
+        if (message?.t === 'rates' && Array.isArray(message.rates)) {
+          this.rates = message.rates;
+          return;
+        }
         if (message?.t !== 'granted' || typeof message.id !== 'number') return;
         this.requests.get(message.id)?.grant?.();
       });
@@ -553,6 +610,7 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
           id,
           provider: request.provider,
           lane: request.lane,
+          reservation: request.reservation,
         });
       }
       return link;
@@ -567,15 +625,19 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
   private lost(link: SlotsLink): void {
     if (this.link !== link) return;
     this.drop(link);
-    if (this.requests.size > 0) void this.attach();
+    if (this.requests.size > 0) {
+      void this.attach();
+      for (const request of this.requests.values()) {
+        if (!request.running) request.dispatch?.();
+      }
+    }
   }
 
   private drop(link: SlotsLink): void {
     if (this.link !== link) return;
     this.link = undefined;
-    link.tunnel.destroy();
+    link.tunnel.end();
     link.control.finishWithRelease(link.lease);
-    for (const request of this.requests.values()) request.grant?.();
   }
 
   async close(): Promise<void> {
@@ -588,6 +650,8 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
       link.control.finishWithRelease(link.lease);
     }
     for (const request of this.requests.values()) {
+      request.cancel?.();
+      request.local?.();
       request.fail?.(new Error('Provider slot broker closed'));
     }
     this.requests.clear();
@@ -648,9 +712,23 @@ export function getProcessProviderSlotBroker(key: string): ProviderSlotBroker | 
   return broker;
 }
 
+export function refreshProcessProviderRates(key: string): void {
+  // Reading a dashboard never starts a daemon.
+  getProcessProviderSlotBroker(key);
+  void processBrokers.get(key)?.refreshRates();
+}
+
+export function updateProcessProviderLimits(key: string, config: ShrikeConfig): void {
+  processBrokers.get(key)?.configure(config);
+  for (const provider of Object.keys(config.providers)) {
+    processProviderRequestLimiter.governor.configure(provider,
+      config.requestLimits.maxInFlightRequests[provider] ?? Number.MAX_SAFE_INTEGER, ratePolicy(config, provider));
+  }
+}
+
 export function getProcessProviderSlotStatus(key: string): ProviderSlotBrokerStatus {
   if (process.env[DAEMON_DISABLE_ENV] === '1' || isBunTestRuntime()) {
-    return { state: 'disabled', detail: 'test/disabled mode' };
+    return { state: 'disabled', detail: 'test/disabled mode', rates: processProviderRequestLimiter.governor.snapshots() };
   }
   return processBrokers.get(key)?.status() ?? { state: 'idle' };
 }

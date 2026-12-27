@@ -16,3 +16,4 @@ export * from './daemon-paths';
 export * from './runtimes/openai-compat';
 export * from './runtimes/anthropic-api';
 export * from './runtimes/harness';
+export * from './provider-governor';

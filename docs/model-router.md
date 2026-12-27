@@ -189,11 +189,34 @@ export interface AgentRuntime {
 | `openai_compat`（自托管） | Prompt/Completion Token、吞吐（tok/s）、平均 TTFT 与重试次数（标记 `billing: "self_hosted"`） | 不计入 USD 上限，受 GPU 超时与 `--max-turns` 约束 |
 
 ### 6.3 Provider 在途限流、瞬态重试与恢复策略
-- `requestLimits.maxInFlightRequests` 按 Provider 限制在途模型请求数；省略该 Provider 表示不限。每个进程先在本地 lane 限流，再通过单用户 daemon 获取跨进程 slot；同一 config root（规范化的配置文件目录）下的所有 Shrike 进程共享一个 unit，不同 Provider 使用独立 lane，不同 config root 相互隔离。它与 `budget.maxConcurrentAgents` 是两层独立控制：前者限制请求，后者限制 Stage 2 specialist worker，仍只在下次审计生效。
-- 跨进程协调采用 OMP daemon 语义：`open` 建立 connection-bound lease，独立 tunnel 处理 `acquire/adopt/release/granted`；进程退出或崩溃关闭连接后由 daemon 自动归还其全部运行中 slot 和排队请求，并唤醒后续 waiter。daemon 重启或连接中断时，仍在运行的请求由客户端重新 attach 后 `adopt` 进新 unit；daemon 不可达时请求不会失败，而是立即回退为本进程限流。daemon 空闲 3 秒自动退出，下次请求按需拉起。
+同一配置目录下的 CLI 与 TUI 进程通过本机 daemon 共享额度。未配置 `rateLimits` 或设置 `mode: off` 时保留原有行为。`maxInFlightRequests` 限制单个 Provider 的在途请求数，`budget.maxConcurrentAgents` 限制单次审计的并行 Agent 数。
+
+例如，若两个 Provider 共用一个上游账号，在各自的 `providers.<id>` 下添加 `rateLimitGroup: team`，再配置以下规则。独立配额直接用 Provider ID 作为规则名。
+
+```yaml
+requestLimits:
+  maxInFlightRequests:
+    anthropic_api: 4
+    anthropic_utility: 2
+  rateLimits:
+    team:
+      mode: adaptive
+      requestsPerMinute: 60
+      tokensPerMinute: 200000
+      burst: 3
+  maxQueueWaitMs: 120000
+```
+
+- **排队**。调度器一次分配并发名额、请求令牌与 Token 预算。组内按入队顺序放行，已达在途上限的 Provider 不阻塞其他有名额的 Provider。取消或超时会移除等待项。`maxQueueWaitMs` 单独限制每次限速排队，设为 0 可关闭该上限。Agent 截止时间及运行时超时仍然有效。排队超时会结束本轮，避免重复排队。
+- **速率**。`fixed` 使用连续补充的令牌桶，每分钟补充 `requestsPerMinute` 次，最多积累 `burst` 次（默认 1）。突发流量可能使任意 60 秒窗口内的请求数短时高于 RPM。普通 429 触发组内冷却，优先采用服务端等待提示。剩余请求数与重置时间可进一步拉开发送间隔。余额不足由凭据恢复逻辑处理。
+- **自适应**。`adaptive` 默认从 30 RPM 开始，有排队需求并收到健康响应时每 30 秒加 5，最高达到配置值。遇到 429 时减半，最低 5 RPM，始终服从配置上限。同一冷却期只降低一次。连续两次 503 会下调已配置的并发上限，健康 60 秒后逐步恢复。参数见 `requestLimits.adaptive`。
+- **Token**。省略 `tokensPerMinute` 时不设本地 TPM 上限。可通过 `ModelRouter` 的 `countInputTokens` 注入模型分词器。默认使用上一轮实际输入量与请求体字节增量估算，首次按每 3 个 UTF-8 字节约 1 Token 估算。输出预留取 `maxOutputTokens` 或 4096。收到 usage 后按实际消耗补扣或返还，没有 usage 时保留预扣。单次估算超过整桶容量时需等到满桶，超额部分从后续补充中扣除。估算与上游实际计量可能存在差异。
+- **统计范围**。通过 ModelRouter 发出的 OpenAI 兼容与 Anthropic 模型请求逐次申请额度，包含重试、切换模型和流式降级。外部 Harness 只能按每次调用计量。健康探测、模型发现和其他工具流量不计入。
+- **跨进程**。daemon 仅接收调度所需的标识、数值及策略。断开连接会释放在途名额并取消排队，已经消耗的速率额度会保留至令牌补满、冷却结束且最近一分钟的统计过期。daemon 重启后客户端重新登记在途请求，历史计数保存在内存中，重启后会丢失。连接不可用时回退为进程内限流。仅使用在途限制时默认空闲 3 秒退出。
+
 - daemon 默认运行目录为 `$XDG_RUNTIME_DIR/shrike/daemon`（无 XDG 时为 `~/.shrike/daemon`），也可用 `SHRIKE_DAEMON_DIR` 隔离；`SHRIKE_DISABLE_DAEMON=1` 仅保留本进程限流；`SHRIKE_DAEMON_IDLE_EXIT_GRACE_MS` 可调整空闲退出时间（`-1` 为不退出）。
 - 可在 TUI `/requests` 中调整 Provider 限流以及 `retry.maxAttemptsPerModel`、`backoffBaseMs`、`backoffMaxMs`、`maxWaitMs` 与 `pauseOnQuotaExhausted`。这些值由后续请求和恢复决策实时读取，不 retroactively 改变已发出的请求。
-- **瞬态错误**（429 速率限制、5xx、`streamIdleTimeout`）：使用带 jitter 的指数退避；同时读取 `retry-after-ms`、`retry-after`、`x-ratelimit-reset-ms` 与 `x-ratelimit-reset`，服务端等待提示优先。超过 `retry.maxWaitMs` 时先尝试凭据或模型恢复，无法恢复则 fail-fast；设为 0 可取消等待上限。退避等待可由 Session 的 AbortSignal 中断。
-- **分层恢复**：同一 turn 内先按策略重试当前模型；账号/配额错误可遍历未使用的同 Provider 凭据；同模型预算耗尽或等待过长时切换同 `policyZone` 的下一个 `fallbackChain` 节点。API Session 会迁移 user/assistant/tool 历史，cooldown 到期后可恢复 primary，PolicyZone 校验不会被绕过。
+- **瞬态错误**（429 速率限制、5xx、`streamIdleTimeout`）：使用带 jitter 的指数退避；同时读取 `retry-after-ms`、`retry-after`、`x-ratelimit-reset-ms` 与 `x-ratelimit-reset`，服务端等待提示优先。同一轮内跨凭据、跨模型累计的退避时间将超过 `retry.maxWaitMs` 时先尝试凭据或模型恢复，无法恢复则 fail-fast；设为 0 可取消等待上限。退避等待可由 Session 的 AbortSignal 中断。
+- **分层恢复**：同一 turn 内先按策略重试当前模型；账号/配额错误可遍历未使用的同 Provider 凭据；同模型预算耗尽或等待过长时切换同 `policyZone` 的下一个 `fallbackChain` 节点。每个模型单独计算尝试次数，恢复时跳过冷却中的候选模型。API Session 会迁移 user/assistant/tool 历史。已有对话历史时会跳过无法导入历史的 Harness。主模型冷却到期后可在下一轮恢复。
 - **重放安全**：已返回 server-side tool result、context overflow 或 payload 过大的失败 turn 不做整轮重放；普通流式 tool call 只有在 Agent 尚未执行它时才可重试。Brief、finding dedupe 与主 Agent Loop 使用同一恢复策略。
 - **账户配额耗尽**（Billing / Quota Exhausted）：`pauseOnQuotaExhausted=true` 时不在当前凭据上盲目等待，但仍可尝试其他凭据或同域 fallback；没有可用恢复路径时返回原始配额错误。
