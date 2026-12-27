@@ -1,6 +1,6 @@
 import type { ToolBus, ToolContext } from '@shrike/mcp-server';
-import type { AgentInputMessage, AgentSession, ModelRouter, ToolCallPayload } from '@shrike/router';
-import type { Finding } from '@shrike/schema';
+import { TurnRecovery, type AgentInputMessage, type AgentSession, type ModelRouter } from '@shrike/router';
+import type { Finding, RetryConfig } from '@shrike/schema';
 import type { ShrikeEventBus } from './events';
 
 export interface AgentLoopOptions {
@@ -13,6 +13,13 @@ export interface AgentLoopOptions {
   readonly maxBudgetUsd?: number | null;
   readonly maxWallClockSec?: number | null;
   readonly submitGraceTurns?: number;
+  readonly maxTransientTurnRetries?: number;
+  readonly retryBackoffBaseMs?: number;
+  readonly retryBackoffMaxMs?: number;
+  readonly retryMaxWaitMs?: number;
+  readonly retryConfig?: () => RetryConfig;
+  readonly retryRandom?: () => number;
+  readonly signal?: AbortSignal;
   readonly eventBus?: ShrikeEventBus;
   readonly runId?: string;
 }
@@ -27,6 +34,7 @@ export interface AgentLoopResult {
     | 'max_turns'
     | 'budget_exceeded'
     | 'wall_clock_exceeded'
+    | 'aborted'
     | 'error';
   readonly error?: string;
 }
@@ -69,10 +77,12 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
   let warned95 = false;
   let warnedTurns = false;
   let warnedFinalTurn = false;
+  let warnedWall70 = false;
+  let warnedWall88 = false;
   let effectiveMaxTurns = opts.maxTurns;
   let graceUsed = 0;
   const maxGrace = opts.submitGraceTurns ?? 2;
-  const recordResponse = (status: number, headers: Headers) => {
+  const recordResponse = (session: AgentSession, status: number, headers: Headers) => {
     const readCount = (key: string) => {
       const value = headers.get(`x-ratelimit-${key}-requests`) ?? headers.get(`anthropic-ratelimit-requests-${key}`);
       return value && /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : undefined;
@@ -80,8 +90,8 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
     opts.eventBus?.emit({
       runId: opts.runId,
       type: 'provider:response',
-      providerId: opts.session.providerId,
-      modelId: opts.session.modelId,
+      providerId: session.providerId,
+      modelId: session.modelId,
       status,
       remainingRequests: readCount('remaining'),
       requestLimit: readCount('limit'),
@@ -89,8 +99,63 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
   };
   const loopStartedMs = Date.now();
   const turnWarnThreshold = Math.max(3, Math.ceil(opts.maxTurns * 0.25));
-
-  const billing = opts.router.config.providers[opts.session.providerId]?.billing ?? 'metered_usd';
+  const recovery = new TurnRecovery({
+    session: opts.session,
+    signal: opts.signal,
+    retryConfig: opts.retryConfig,
+    maxTransientTurnRetries: opts.maxTransientTurnRetries,
+    retryBackoffBaseMs: opts.retryBackoffBaseMs,
+    retryBackoffMaxMs: opts.retryBackoffMaxMs,
+    retryMaxWaitMs: opts.retryMaxWaitMs,
+    retryRandom: opts.retryRandom,
+    wallRemaining: () =>
+      !opts.maxWallClockSec ||
+      opts.maxWallClockSec <= 0 ||
+      Date.now() - loopStartedMs < opts.maxWallClockSec * 1000,
+    onResponse: recordResponse,
+    onUsage: (session, usage) => {
+      opts.router.ledger.record({
+        providerId: session.providerId,
+        modelId: session.modelId,
+        role: opts.toolContext.role,
+        billing: opts.router.config.providers[session.providerId]?.billing ?? 'metered_usd',
+        usage,
+      });
+      opts.eventBus?.emit({
+        runId: opts.runId,
+        type: 'usage:updated',
+        agentId: opts.toolContext.agentId,
+        role: opts.toolContext.role,
+        providerId: session.providerId,
+        modelId: session.modelId,
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        cacheReadTokens: usage.cacheReadTokens ?? 0,
+        estimatedUsd: usage.estimatedUsd ?? 0,
+        totalUsd: opts.router.ledger.getTotalUsd(),
+      });
+    },
+    onNotice: (text, retryAttempt) => {
+      opts.eventBus?.emit({
+        runId: opts.runId,
+        type: 'agent:text',
+        retryAttempt,
+        agentId: opts.toolContext.agentId,
+        text,
+      });
+    },
+    onModelChanged: () => {
+      opts.eventBus?.emit({
+        runId: opts.runId,
+        type: 'agent:turn',
+        agentId: opts.toolContext.agentId,
+        turn: Math.max(1, turns),
+        maxTurns: effectiveMaxTurns,
+        providerId: opts.session.providerId,
+        modelId: opts.session.modelId,
+      });
+    },
+  });
 
   while (turns < effectiveMaxTurns) {
     if (
@@ -106,6 +171,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
       };
     }
 
+    await recovery.restorePrimary();
     turns += 1;
     opts.eventBus?.emit({
       runId: opts.runId,
@@ -141,40 +207,19 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
     const inputToSend = pendingInputs.shift()!;
     opts.toolContext.runStore.appendMessage(opts.toolContext.agentId, inputToSend.role, inputToSend);
 
-    const toolCalls: ToolCallPayload[] = [];
-    let turnText = '';
-    let turnError: string | undefined;
-
-    for await (const ev of opts.session.send(inputToSend, recordResponse)) {
-      if (ev.type === 'text_delta') {
-        turnText += ev.payload.text;
-      } else if (ev.type === 'tool_call') {
-        toolCalls.push(ev.payload);
-      } else if (ev.type === 'usage') {
-        opts.router.ledger.record({
-          providerId: opts.session.providerId,
-          modelId: opts.session.modelId,
-          role: opts.toolContext.role,
-          billing,
-          usage: ev.payload,
-        });
-        opts.eventBus?.emit({
-          runId: opts.runId,
-          type: 'usage:updated',
-          agentId: opts.toolContext.agentId,
-          role: opts.toolContext.role,
-          providerId: opts.session.providerId,
-          modelId: opts.session.modelId,
-          inputTokens: ev.payload.inputTokens,
-          outputTokens: ev.payload.outputTokens,
-          cacheReadTokens: ev.payload.cacheReadTokens ?? 0,
-          estimatedUsd: ev.payload.estimatedUsd ?? 0,
-          totalUsd: opts.router.ledger.getTotalUsd(),
-        });
-      } else if (ev.type === 'error') {
-        turnError = ev.payload.message;
-      }
+    const recoveredTurn = await recovery.run(inputToSend);
+    if (recoveredTurn.aborted) {
+      return {
+        turns,
+        completed: false,
+        finalText,
+        stopReason: 'aborted',
+        error: recoveredTurn.error ?? 'cancelled',
+      };
     }
+    const toolCalls = recoveredTurn.toolCalls;
+    const turnText = recoveredTurn.text;
+    const turnError = recoveredTurn.error;
 
     if (turnText) {
       finalText = turnText;
@@ -187,7 +232,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
       });
     }
 
-    if (turnError && toolCalls.length === 0) {
+    if (turnError) {
       return {
         turns,
         completed: false,
@@ -315,6 +360,22 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
         warnedTurns = true;
         notices.push(
           `[SYSTEM] ${remaining} turn(s) remaining (${turns}/${effectiveMaxTurns}). Submit validated findings via submit_finding and finish with agent_finish.`,
+        );
+      }
+    }
+
+    if (!finishedByTool && opts.maxWallClockSec && opts.maxWallClockSec > 0) {
+      const elapsedSec = (Date.now() - loopStartedMs) / 1000;
+      const wallRatio = elapsedSec / opts.maxWallClockSec;
+      if (wallRatio >= 0.88 && !warnedWall88) {
+        warnedWall88 = true;
+        notices.push(
+          `[SYSTEM] URGENT: Wall-clock budget reached ${Math.round(wallRatio * 100)}% (${Math.round(elapsedSec)}s/${opts.maxWallClockSec}s). STOP reading new files immediately! Call submit_finding for every confirmed issue right now, then call agent_finish.`,
+        );
+      } else if (wallRatio >= 0.70 && !warnedWall70) {
+        warnedWall70 = true;
+        notices.push(
+          `[SYSTEM] Wall-clock budget reached ${Math.round(wallRatio * 100)}% (${Math.round(elapsedSec)}s/${opts.maxWallClockSec}s). Begin wrapping up: call submit_finding for confirmed issues now instead of exploring new files.`,
         );
       }
     }

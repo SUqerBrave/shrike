@@ -109,10 +109,16 @@ export const RetryConfigSchema = z.object({
   maxAttemptsPerModel: z.number().int().positive().default(3),
   backoffBaseMs: z.number().int().nonnegative().default(1000),
   backoffMaxMs: z.number().int().positive().default(15000),
+  maxWaitMs: z.number().int().nonnegative().default(300000),
   pauseOnQuotaExhausted: z.boolean().default(true),
   fallbackChains: z.record(z.string(), z.array(ModelRefSchema)).default({}),
 });
 export type RetryConfig = z.infer<typeof RetryConfigSchema>;
+
+export const RequestLimitsConfigSchema = z.object({
+  maxInFlightRequests: z.record(z.string().min(1), z.number().int().positive()).default({}),
+});
+export type RequestLimitsConfig = z.infer<typeof RequestLimitsConfigSchema>;
 
 export const StaticEngineConfigSchema = z.object({
   useNativeIndexer: z.boolean().default(true),
@@ -171,6 +177,7 @@ export type SandboxConfig = z.infer<typeof SandboxConfigSchema>;
 
 export const BudgetConfigSchema = z.object({
   maxUsd: z.number().positive().nullable().default(null),
+  maxConcurrentAgents: z.number().int().positive().default(5),
   maxTurnsPerAgent: z.number().int().positive().default(40),
   maxTurnsByRole: z.record(z.string(), z.number().int().positive()).default({}),
   maxWallClockSecPerAgent: z.number().positive().nullable().default(null),
@@ -205,6 +212,7 @@ export const ShrikeConfigSchema = z.object({
   policyZones: PolicyZonesSchema,
   modelRoles: z.record(z.string().min(1), ModelRoleConfigSchema),
   retry: RetryConfigSchema,
+  requestLimits: RequestLimitsConfigSchema.default({}),
   staticEngine: StaticEngineConfigSchema.default({}),
   sandbox: SandboxConfigSchema,
   budget: BudgetConfigSchema.default({}),

@@ -13,7 +13,7 @@ import {
   renderComparisonMarkdown,
   runBenchmarkSuite,
 } from '@shrike/bench';
-import { ModelRouter, loadConfig } from '@shrike/router';
+import { ModelRouter, loadConfig, resolveCoordinationRoot } from '@shrike/router';
 import { atomicWriteJson, atomicWriteText } from '@shrike/store';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -99,7 +99,8 @@ async function cmdRun(args: string[]): Promise<number> {
   if (engine === 'full') {
     const loaded = loadConfig(configPath);
     config = loaded.config;
-    routerFactory = () => new ModelRouter(loaded.config);
+    const coordinationKey = resolveCoordinationRoot(loaded.path);
+    routerFactory = () => new ModelRouter(loaded.config, undefined, { coordinationKey });
   } else if (configPath) {
     config = loadConfig(configPath).config;
   }

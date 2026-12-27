@@ -1,4 +1,4 @@
-import type { ModelRouter } from '@shrike/router';
+import { TurnRecovery, type ModelRouter } from '@shrike/router';
 import type { CodeLocation, DependencyMetadata, Finding, FindingCategory } from '@shrike/schema';
 
 export function checkDependencyDuplicate(
@@ -144,10 +144,16 @@ export async function checkFindingDuplicate(
     });
 
     let text = '';
-    for await (const ev of session.send({ role: 'user', content: prompt })) {
-      if (ev.type === 'text_delta') text += ev.payload.text;
+    try {
+      const recovered = await new TurnRecovery({
+        session,
+        retryConfig: () => opts.router!.config.retry,
+      }).run({ role: 'user', content: prompt });
+      if (recovered.error) throw new Error(recovered.error);
+      text = recovered.text;
+    } finally {
+      await session.close();
     }
-    await session.close();
 
     const start = text.indexOf('{');
     const end = text.lastIndexOf('}');

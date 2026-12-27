@@ -1,6 +1,7 @@
 import type { ProviderConfig } from '@shrike/schema';
 import { resolveProviderAuth, type AuthStore } from '../auth-store';
 import type {
+  AgentHistoryEntry,
   AgentInputMessage,
   AgentRuntime,
   AgentSession,
@@ -8,7 +9,34 @@ import type {
   HealthCheckResult,
   ResponseObserver,
   SessionSpec,
+  ToolCallPayload,
 } from '../types';
+
+function cloneHistoryEntry(entry: AgentHistoryEntry): AgentHistoryEntry {
+  if (entry.role === 'assistant') {
+    return {
+      ...entry,
+      toolCalls: entry.toolCalls.map((call) => ({ ...call })),
+    };
+  }
+  if (entry.role === 'tool_results') {
+    return { ...entry, results: entry.results.map((result) => ({ ...result })) };
+  }
+  return { ...entry };
+}
+
+function toolCallInput(call: ToolCallPayload): Record<string, unknown> {
+  if (call.parsedArguments) return call.parsedArguments;
+  try {
+    const parsed: unknown = JSON.parse(call.argumentsRaw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Invalid imported arguments are represented as an empty Anthropic tool input.
+  }
+  return {};
+}
 
 export interface AnthropicSystemBlock {
   type: 'text';
@@ -87,7 +115,9 @@ export class AnthropicApiRuntime implements AgentRuntime {
 
   async spawnSession(spec: SessionSpec & { providerId: string }): Promise<AgentSession> {
     const provider = this.getProvider(spec.providerId);
-    const auth = resolveProviderAuth(spec.providerId, provider, this.authStore);
+    const auth = resolveProviderAuth(spec.providerId, provider, this.authStore, {
+      credentialId: spec.credentialId,
+    });
     if (!auth.apiKey) {
       throw new Error(
         `Missing credentials for provider "${spec.providerId}": ${auth.detail}`,
@@ -97,7 +127,7 @@ export class AnthropicApiRuntime implements AgentRuntime {
       /\/+$/,
       '',
     );
-    return new AnthropicApiSession(spec, provider, auth.apiKey, baseUrl);
+    return new AnthropicApiSession(spec, provider, auth.apiKey, baseUrl, auth.credentialId);
   }
 }
 
@@ -106,11 +136,14 @@ class AnthropicApiSession implements AgentSession {
   readonly providerId: string;
   readonly modelId: string;
   readonly policyZone;
+  readonly credentialId?: number;
+  readonly signal?: AbortSignal;
   private readonly spec: SessionSpec;
   private readonly provider: ProviderConfig;
   private readonly apiKey: string;
   private readonly baseUrl: string;
   private readonly messages: Array<Record<string, unknown>> = [];
+  private readonly history: AgentHistoryEntry[] = [];
   private abortController?: AbortController;
 
   constructor(
@@ -118,11 +151,14 @@ class AnthropicApiSession implements AgentSession {
     provider: ProviderConfig,
     apiKey: string,
     baseUrl?: string,
+    credentialId?: number,
   ) {
     this.sessionId = `${spec.agentId}-${Date.now()}`;
     this.providerId = spec.providerId;
     this.modelId = spec.modelId;
     this.policyZone = spec.policyZone;
+    this.credentialId = credentialId;
+    this.signal = spec.signal;
     this.spec = spec;
     this.provider = provider;
     this.apiKey = apiKey;
@@ -132,8 +168,7 @@ class AnthropicApiSession implements AgentSession {
     );
   }
 
-  async *send(input: AgentInputMessage, onResponse?: ResponseObserver): AsyncIterable<AgentTurnEvent> {
-    const prevMsgLen = this.messages.length;
+  private appendInput(input: AgentInputMessage): void {
     if (input.role === 'user') {
       this.messages.push({ role: 'user', content: input.content });
     } else if (input.role === 'tool_result') {
@@ -157,6 +192,13 @@ class AnthropicApiSession implements AgentSession {
         })),
       });
     }
+    this.history.push(input);
+  }
+
+  async *send(input: AgentInputMessage, onResponse?: ResponseObserver): AsyncIterable<AgentTurnEvent> {
+    const prevMsgLen = this.messages.length;
+    const prevHistoryLen = this.history.length;
+    this.appendInput(input);
 
     const started = Date.now();
     const controller = new AbortController();
@@ -197,6 +239,7 @@ class AnthropicApiSession implements AgentSession {
 
       if (!res.ok) {
         this.messages.length = prevMsgLen;
+        this.history.length = prevHistoryLen;
         const errText = await res.text();
         yield {
           type: 'error',
@@ -222,12 +265,23 @@ class AnthropicApiSession implements AgentSession {
       };
 
       const contentBlocks = data.content ?? [];
+      const text = contentBlocks
+        .filter((block) => block.type === 'text')
+        .map((block) => block.text ?? '')
+        .join('');
+      const toolCalls: ToolCallPayload[] = contentBlocks
+        .filter((block) => block.type === 'tool_use' && block.id && block.name)
+        .map((block) => ({
+          id: block.id!,
+          name: block.name!,
+          argumentsRaw: JSON.stringify(block.input ?? {}),
+          parsedArguments: block.input ?? {},
+        }));
       this.messages.push({ role: 'assistant', content: contentBlocks });
+      this.history.push({ role: 'assistant', content: text, toolCalls });
 
-      let text = '';
       for (const block of contentBlocks) {
         if (block.type === 'text' && block.text) {
-          text += block.text;
           yield { type: 'text_delta', payload: { text: block.text }, timestampMs: Date.now() };
         } else if (block.type === 'tool_use' && block.id && block.name) {
           yield {
@@ -261,6 +315,7 @@ class AnthropicApiSession implements AgentSession {
       };
     } catch (err) {
       this.messages.length = prevMsgLen;
+      this.history.length = prevHistoryLen;
       yield {
         type: 'error',
         payload: { message: err instanceof Error ? err.message : String(err), retryable: true },
@@ -268,6 +323,34 @@ class AnthropicApiSession implements AgentSession {
       };
     } finally {
       this.abortController = undefined;
+    }
+  }
+
+  exportHistory(): readonly AgentHistoryEntry[] {
+    return this.history.map(cloneHistoryEntry);
+  }
+
+  importHistory(history: readonly AgentHistoryEntry[]): void {
+    const imported = history.map(cloneHistoryEntry);
+    this.messages.length = 0;
+    this.history.length = 0;
+    for (const entry of imported) {
+      if (entry.role !== 'assistant') {
+        this.appendInput(entry);
+        continue;
+      }
+      const content: Array<Record<string, unknown>> = [];
+      if (entry.content) content.push({ type: 'text', text: entry.content });
+      for (const call of entry.toolCalls) {
+        content.push({
+          type: 'tool_use',
+          id: call.id,
+          name: call.name,
+          input: toolCallInput(call),
+        });
+      }
+      this.messages.push({ role: 'assistant', content });
+      this.history.push(entry);
     }
   }
 

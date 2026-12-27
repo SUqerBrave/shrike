@@ -188,6 +188,12 @@ export interface AgentRuntime {
 | `direct_api`（BYOK） | 精确输入/输出/缓存读写 Token 与模型单价折算 USD | 达 80%/95% 发出收尾预警；达 100% 时按策略优雅停止或暂停（保留会话待 `shrike resume --max-budget` 提高上限） |
 | `openai_compat`（自托管） | Prompt/Completion Token、吞吐（tok/s）、平均 TTFT 与重试次数（标记 `billing: "self_hosted"`） | 不计入 USD 上限，受 GPU 超时与 `--max-turns` 约束 |
 
-### 6.3 瞬态重试与配额暂停策略
-- **瞬态错误**（429 速率限制、5xx、`streamIdleTimeout`）：按指数退避（含 jitter）重试，达到上限后切换同 `policyZone` 内的下一个 `fallbackChain` 节点。
-- **账户配额耗尽**（Billing / Quota Exhausted）：不盲目重试，立即挂起相关 Agent，将 SQLite 会话快照刷盘并标记 `pause_reason: "provider_quota_exhausted"`，等待用户更换凭据或通过 `shrike resume` 恢复。
+### 6.3 Provider 在途限流、瞬态重试与恢复策略
+- `requestLimits.maxInFlightRequests` 按 Provider 限制在途模型请求数；省略该 Provider 表示不限。每个进程先在本地 lane 限流，再通过单用户 daemon 获取跨进程 slot；同一 config root（规范化的配置文件目录）下的所有 Shrike 进程共享一个 unit，不同 Provider 使用独立 lane，不同 config root 相互隔离。它与 `budget.maxConcurrentAgents` 是两层独立控制：前者限制请求，后者限制 Stage 2 specialist worker，仍只在下次审计生效。
+- 跨进程协调采用 OMP daemon 语义：`open` 建立 connection-bound lease，独立 tunnel 处理 `acquire/adopt/release/granted`；进程退出或崩溃关闭连接后由 daemon 自动归还其全部运行中 slot 和排队请求，并唤醒后续 waiter。daemon 重启或连接中断时，仍在运行的请求由客户端重新 attach 后 `adopt` 进新 unit；daemon 不可达时请求不会失败，而是立即回退为本进程限流。daemon 空闲 3 秒自动退出，下次请求按需拉起。
+- daemon 默认运行目录为 `$XDG_RUNTIME_DIR/shrike/daemon`（无 XDG 时为 `~/.shrike/daemon`），也可用 `SHRIKE_DAEMON_DIR` 隔离；`SHRIKE_DISABLE_DAEMON=1` 仅保留本进程限流；`SHRIKE_DAEMON_IDLE_EXIT_GRACE_MS` 可调整空闲退出时间（`-1` 为不退出）。
+- 可在 TUI `/requests` 中调整 Provider 限流以及 `retry.maxAttemptsPerModel`、`backoffBaseMs`、`backoffMaxMs`、`maxWaitMs` 与 `pauseOnQuotaExhausted`。这些值由后续请求和恢复决策实时读取，不 retroactively 改变已发出的请求。
+- **瞬态错误**（429 速率限制、5xx、`streamIdleTimeout`）：使用带 jitter 的指数退避；同时读取 `retry-after-ms`、`retry-after`、`x-ratelimit-reset-ms` 与 `x-ratelimit-reset`，服务端等待提示优先。超过 `retry.maxWaitMs` 时先尝试凭据或模型恢复，无法恢复则 fail-fast；设为 0 可取消等待上限。退避等待可由 Session 的 AbortSignal 中断。
+- **分层恢复**：同一 turn 内先按策略重试当前模型；账号/配额错误可遍历未使用的同 Provider 凭据；同模型预算耗尽或等待过长时切换同 `policyZone` 的下一个 `fallbackChain` 节点。API Session 会迁移 user/assistant/tool 历史，cooldown 到期后可恢复 primary，PolicyZone 校验不会被绕过。
+- **重放安全**：已返回 server-side tool result、context overflow 或 payload 过大的失败 turn 不做整轮重放；普通流式 tool call 只有在 Agent 尚未执行它时才可重试。Brief、finding dedupe 与主 Agent Loop 使用同一恢复策略。
+- **账户配额耗尽**（Billing / Quota Exhausted）：`pauseOnQuotaExhausted=true` 时不在当前凭据上盲目等待，但仍可尝试其他凭据或同域 fallback；没有可用恢复路径时返回原始配额错误。

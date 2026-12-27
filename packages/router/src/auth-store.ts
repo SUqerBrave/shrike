@@ -39,6 +39,7 @@ export interface ResolvedProviderAuth {
   readonly baseUrl?: string;
   readonly source: 'env' | 'api_key' | 'oauth' | 'cli_harness' | 'none';
   readonly detail: string;
+  readonly credentialId?: number;
   readonly accountLabel?: string;
   readonly expired?: boolean;
 }
@@ -207,6 +208,13 @@ export class AuthStore {
     return row ? rowToCredential(row) : null;
   }
 
+  getCredentialById(id: number): StoredCredential | null {
+    const row = this.db
+      .query('SELECT * FROM credentials WHERE id = ? LIMIT 1')
+      .get(id) as CredentialRow | null;
+    return row ? rowToCredential(row) : null;
+  }
+
   listCredentials(providerId?: string): StoredCredential[] {
     const rows = providerId
       ? (this.db
@@ -280,6 +288,23 @@ function candidateCredentialIds(providerId: string): string[] {
   return ids;
 }
 
+export function listProviderCredentialCandidates(
+  providerId: string,
+  authStore?: AuthStore,
+): StoredCredential[] {
+  const store = authStore ?? getDefaultAuthStore();
+  const candidates: StoredCredential[] = [];
+  const seen = new Set<number>();
+  for (const candidateProviderId of candidateCredentialIds(providerId)) {
+    for (const cred of store.listCredentials(candidateProviderId)) {
+      if (seen.has(cred.id)) continue;
+      seen.add(cred.id);
+      candidates.push(cred);
+    }
+  }
+  return candidates;
+}
+
 function findCredentialWithSibling(
   store: AuthStore,
   providerId: string,
@@ -293,10 +318,52 @@ function findCredentialWithSibling(
   return null;
 }
 
+function resolveStoredCredential(
+  cred: StoredCredential,
+  provider: ProviderConfig,
+): ResolvedProviderAuth | null {
+  const baseUrl = cred.baseUrl ?? provider.baseUrl;
+  if (cred.type === 'oauth') {
+    const isExpired =
+      cred.expiresAt !== undefined && Date.now() >= cred.expiresAt - 60_000;
+    if (isExpired) {
+      return {
+        apiKey: '',
+        baseUrl,
+        source: 'oauth',
+        credentialId: cred.id,
+        accountLabel: cred.accountLabel,
+        detail: 'OAuth token expired',
+        expired: true,
+      };
+    }
+    return {
+      apiKey: cred.accessToken,
+      baseUrl,
+      source: 'oauth',
+      credentialId: cred.id,
+      accountLabel: cred.accountLabel,
+      detail: `OAUTH:${cred.accountLabel}`,
+    };
+  }
+  if (cred.type === 'api_key' && cred.accessToken) {
+    return {
+      apiKey: cred.accessToken,
+      baseUrl,
+      source: 'api_key',
+      credentialId: cred.id,
+      accountLabel: cred.accountLabel,
+      detail: `STORED:${cred.accountLabel}`,
+    };
+  }
+  return null;
+}
+
 export function resolveProviderAuth(
   providerId: string,
   provider: ProviderConfig,
   authStore?: AuthStore,
+  options?: { credentialId?: number },
 ): ResolvedProviderAuth {
   if (provider.runtime === 'harness_acp' || provider.runtime === 'harness_jsonrpc') {
     const cmd = provider.command ?? (provider.runtime === 'harness_jsonrpc' ? 'codex' : 'claude');
@@ -310,9 +377,10 @@ export function resolveProviderAuth(
   const isAnthropic =
     provider.runtime === 'direct_api' && (provider.adapter ?? 'openai') === 'anthropic';
   const envName = provider.apiKeyEnv ?? (isAnthropic ? 'ANTHROPIC_API_KEY' : undefined);
+  const credentialId = options?.credentialId;
 
-  // Priority 1: explicit environment variable
-  if (envName) {
+  // An explicit credential bypasses environment and default-account selection.
+  if (credentialId === undefined && envName) {
     const envVal = process.env[envName]?.trim();
     if (envVal) {
       return {
@@ -324,57 +392,34 @@ export function resolveProviderAuth(
     }
   }
 
-  // Priority 2: AuthStore (including sibling *_fast / *_utility inheritance)
   let found: { cred: StoredCredential; matchedProviderId: string } | null = null;
   try {
     const store = authStore ?? getDefaultAuthStore();
-    found = findCredentialWithSibling(store, providerId);
+    if (credentialId !== undefined) {
+      const cred = store.getCredentialById(credentialId);
+      found = cred ? { cred, matchedProviderId: cred.providerId } : null;
+    } else {
+      found = findCredentialWithSibling(store, providerId);
+    }
   } catch {
     found = null;
   }
 
   if (found) {
-    const { cred } = found;
-    const baseUrl = cred.baseUrl ?? provider.baseUrl;
-    if (cred.type === 'oauth') {
-      const isExpired =
-        cred.expiresAt !== undefined && Date.now() >= cred.expiresAt - 60_000;
-      if (isExpired) {
-        return {
-          apiKey: '',
-          baseUrl,
-          source: 'oauth',
-          accountLabel: cred.accountLabel,
-          detail: 'OAuth token expired',
-          expired: true,
-        };
-      }
-      return {
-        apiKey: cred.accessToken,
-        baseUrl,
-        source: 'oauth',
-        accountLabel: cred.accountLabel,
-        detail: `OAUTH:${cred.accountLabel}`,
-      };
-    }
-    if (cred.type === 'api_key' && cred.accessToken) {
-      return {
-        apiKey: cred.accessToken,
-        baseUrl,
-        source: 'api_key',
-        accountLabel: cred.accountLabel,
-        detail: `STORED:${cred.accountLabel}`,
-      };
-    }
+    const resolved = resolveStoredCredential(found.cred, provider);
+    if (resolved) return resolved;
   }
 
   return {
     apiKey: '',
     baseUrl: provider.baseUrl,
     source: 'none',
-    detail: envName
-      ? `Unauthenticated (${envName} / shrike login ${providerId})`
-      : 'No credentials',
+    detail:
+      credentialId !== undefined
+        ? `Credential #${credentialId} not found or unusable`
+        : envName
+          ? `Unauthenticated (${envName} / shrike login ${providerId})`
+          : 'No credentials',
   };
 }
 
@@ -385,13 +430,22 @@ export async function resolveProviderAuthAsync(
     authStore?: AuthStore;
     refreshers?: Readonly<Record<string, OAuthRefresher>>;
     signal?: AbortSignal;
+    credentialId?: number;
   },
 ): Promise<ResolvedProviderAuth> {
-  const initial = resolveProviderAuth(providerId, provider, opts?.authStore);
+  const initial = resolveProviderAuth(providerId, provider, opts?.authStore, {
+    credentialId: opts?.credentialId,
+  });
   if (!initial.expired) return initial;
 
   const store = opts?.authStore ?? getDefaultAuthStore();
-  const found = findCredentialWithSibling(store, providerId);
+  let found: { cred: StoredCredential; matchedProviderId: string } | null;
+  if (opts?.credentialId !== undefined) {
+    const cred = store.getCredentialById(opts.credentialId);
+    found = cred ? { cred, matchedProviderId: cred.providerId } : null;
+  } else {
+    found = findCredentialWithSibling(store, providerId);
+  }
   if (!found) return initial;
 
   const refresher =
@@ -415,6 +469,7 @@ export async function resolveProviderAuthAsync(
     apiKey: updated.accessToken,
     baseUrl: updated.baseUrl ?? provider.baseUrl,
     source: 'oauth',
+    credentialId: updated.id,
     accountLabel: updated.accountLabel,
     detail: `OAUTH:${updated.accountLabel}`,
   };

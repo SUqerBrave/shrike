@@ -1,5 +1,5 @@
 import { findLatestRunId, resumeAuditRun } from '@shrike/core';
-import { ModelRouter, loadConfig } from '@shrike/router';
+import { ModelRouter, loadConfig, resolveCoordinationRoot } from '@shrike/router';
 
 function getFlagValue(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -14,7 +14,7 @@ export async function runResumeCommand(args: string[]): Promise<number> {
   const enablePatch = args.includes('--patch');
 
   try {
-    const { config } = loadConfig(configPath);
+    const { config, path: resolvedConfigPath } = loadConfig(configPath);
     const runsDir = getFlagValue(args, '--runs-dir') ?? config.reporting.runsDir;
     const runId = explicitRunId ?? findLatestRunId(runsDir);
     if (!runId) {
@@ -22,7 +22,9 @@ export async function runResumeCommand(args: string[]): Promise<number> {
       return 1;
     }
 
-    const router = new ModelRouter(config);
+    const router = new ModelRouter(config, undefined, {
+      coordinationKey: resolveCoordinationRoot(resolvedConfigPath),
+    });
     const res = await resumeAuditRun({
       runId,
       runsDir,

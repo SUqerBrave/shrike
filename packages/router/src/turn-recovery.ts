@@ -1,0 +1,183 @@
+import type { RetryConfig } from '@shrike/schema';
+import {
+  calculateRetryBackoffDelayMs,
+  getRetryAfterMsFromHeaders,
+  waitForRetry,
+  type AgentInputMessage,
+  type AgentSession,
+  type AgentSessionRecovery,
+  type ToolCallPayload,
+  type UsagePayload,
+} from '@shrike/router';
+
+interface RetryPolicy {
+  readonly maxRetries: number;
+  readonly baseDelayMs: number;
+  readonly maxBackoffMs: number;
+  readonly maxWaitMs: number;
+  readonly pauseOnQuotaExhausted: boolean;
+}
+
+export interface TurnRecoveryOptions {
+  readonly session: AgentSession;
+  readonly signal?: AbortSignal;
+  readonly retryConfig?: () => RetryConfig;
+  readonly maxTransientTurnRetries?: number;
+  readonly retryBackoffBaseMs?: number;
+  readonly retryBackoffMaxMs?: number;
+  readonly retryMaxWaitMs?: number;
+  readonly retryRandom?: () => number;
+  readonly retryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
+  readonly wallRemaining?: () => boolean;
+  readonly onResponse?: (session: AgentSession, status: number, headers: Headers) => void;
+  readonly onUsage?: (session: AgentSession, usage: UsagePayload) => void;
+  readonly onNotice?: (text: string, retryAttempt?: number) => void;
+  readonly onModelChanged?: (recovery: AgentSessionRecovery) => void;
+}
+
+export interface TurnRecoveryResult {
+  readonly text: string;
+  readonly toolCalls: ToolCallPayload[];
+  readonly error?: string;
+  readonly aborted?: boolean;
+}
+
+/** Same-model retries, credential rotation, model fallback, and replay safety for one turn. */
+export class TurnRecovery {
+  private readonly options: TurnRecoveryOptions;
+
+  constructor(options: TurnRecoveryOptions) {
+    this.options = options;
+  }
+
+  async restorePrimary(): Promise<void> {
+    const recovery = await this.options.session.restorePrimary?.();
+    if (recovery) this.noteRecovery(recovery);
+  }
+
+  async run(input: AgentInputMessage): Promise<TurnRecoveryResult> {
+    let retryAttempt = 0;
+    for (;;) {
+      let text = '';
+      let error: string | undefined;
+      let retryable = false;
+      let quotaExhausted = false;
+      let hasServerToolResults = false;
+      let status: number | undefined;
+      let retryAfterMs: number | undefined;
+      const toolCalls: ToolCallPayload[] = [];
+      const session = this.options.session;
+
+      try {
+        for await (const event of session.send(input, (responseStatus, headers) => {
+          status = responseStatus;
+          retryAfterMs = getRetryAfterMsFromHeaders(headers);
+          this.options.onResponse?.(session, responseStatus, headers);
+        })) {
+          if (event.type === 'text_delta') text += event.payload.text;
+          else if (event.type === 'tool_call') toolCalls.push(event.payload);
+          else if (event.type === 'tool_result') hasServerToolResults = true;
+          else if (event.type === 'usage') this.options.onUsage?.(session, event.payload);
+          else if (event.type === 'error') {
+            error = event.payload.message;
+            retryable = Boolean(event.payload.retryable);
+            quotaExhausted = Boolean(event.payload.quotaExhausted);
+          }
+        }
+      } catch (cause) {
+        error = cause instanceof Error ? cause.message : String(cause);
+        retryable = true;
+      }
+
+      if (this.aborted()) return { text, toolCalls, error, aborted: true };
+      if (!error || hasServerToolResults || isNonReplayableInputError(error, status)) {
+        return { text, toolCalls, error };
+      }
+      if (this.options.wallRemaining && !this.options.wallRemaining()) return { text, toolCalls, error };
+
+      const policy = this.policy();
+      status ??= parseHttpStatus(error);
+      const backoffMs = calculateRetryBackoffDelayMs(
+        policy.baseDelayMs,
+        retryAttempt + 1,
+        policy.maxBackoffMs,
+        this.options.retryRandom,
+      );
+      const delayMs = Math.max(backoffMs, retryAfterMs ?? 0);
+      const mayRetrySameModel =
+        retryable &&
+        (!quotaExhausted || !policy.pauseOnQuotaExhausted) &&
+        retryAttempt < policy.maxRetries;
+      const exceedsWaitCap = policy.maxWaitMs > 0 && delayMs > policy.maxWaitMs;
+      const needsRecovery = !mayRetrySameModel || exceedsWaitCap || quotaExhausted;
+
+      if (needsRecovery && session.recover) {
+        const recovery = await session.recover({
+          message: error,
+          status,
+          quotaExhausted,
+          cooldownMs: delayMs,
+        });
+        if (this.aborted()) return { text, toolCalls, error, aborted: true };
+        if (recovery) {
+          this.noteRecovery(recovery, retryAttempt + 1);
+          retryAttempt = recovery.kind === 'model' ? 1 : retryAttempt + 1;
+          continue;
+        }
+      }
+
+      if (exceedsWaitCap) {
+        return {
+          text,
+          toolCalls,
+          error: `Retry requires ${Math.ceil(delayMs)}ms wait, exceeds retry.maxWaitMs (${policy.maxWaitMs}ms). Original error: ${error}`,
+        };
+      }
+
+      if (mayRetrySameModel) {
+        retryAttempt += 1;
+        this.options.onNotice?.(
+          `[retry ${retryAttempt}/${policy.maxRetries}] transient turn error (${error}); retrying${delayMs > 0 ? ` in ${Math.ceil(delayMs)}ms` : ''}`,
+          retryAttempt,
+        );
+        try {
+          await (this.options.retryWait ?? waitForRetry)(delayMs, this.options.signal ?? session.signal);
+        } catch {
+          return { text, toolCalls, error, aborted: true };
+        }
+        continue;
+      }
+      return { text, toolCalls, error };
+    }
+  }
+
+  private policy(): RetryPolicy {
+    const config = this.options.retryConfig?.();
+    return {
+      maxRetries: this.options.maxTransientTurnRetries ?? (config ? config.maxAttemptsPerModel - 1 : 2),
+      baseDelayMs: this.options.retryBackoffBaseMs ?? config?.backoffBaseMs ?? 1500,
+      maxBackoffMs: this.options.retryBackoffMaxMs ?? config?.backoffMaxMs ?? 10_000,
+      maxWaitMs: this.options.retryMaxWaitMs ?? config?.maxWaitMs ?? 300_000,
+      pauseOnQuotaExhausted: config?.pauseOnQuotaExhausted ?? true,
+    };
+  }
+
+  private noteRecovery(recovery: AgentSessionRecovery, retryAttempt?: number): void {
+    const action = recovery.kind === 'credential' ? 'credential rotation' : 'model fallback';
+    this.options.onNotice?.(`[recovery] ${action}: ${recovery.fromRef} → ${recovery.toRef}`, retryAttempt);
+    if (recovery.kind === 'model') this.options.onModelChanged?.(recovery);
+  }
+
+  private aborted(): boolean {
+    return Boolean((this.options.signal ?? this.options.session.signal)?.aborted);
+  }
+}
+
+function parseHttpStatus(message: string): number | undefined {
+  const match = /\bHTTP\s+(\d{3})\b/i.exec(message);
+  return match ? Number(match[1]) : undefined;
+}
+
+function isNonReplayableInputError(message: string, status: number | undefined): boolean {
+  return status === 413 || /context(?:\s|_)*(?:length|window)|too many tokens|maximum context/i.test(message);
+}

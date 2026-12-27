@@ -3,11 +3,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { runModelsInteractive } from '../apps/cli/src/commands/models';
-import { classifyAuditUnitTier, runAgentLoop, runAuditPipeline } from '../packages/core/src';
+import { ShrikeEventBus, classifyAuditUnitTier, runAgentLoop, runAuditPipeline } from '../packages/core/src';
 import { PolicyToolDeniedError, ToolBus, assertToolAllowed } from '../packages/mcp-server/src';
 import {
   CONFIG_PROFILES,
   ModelRouter,
+  OpenAICompatRuntime,
   applyConfigProfile,
   loadConfig,
   loadConfigFromYamlString,
@@ -418,7 +419,7 @@ describe('Turn budgeting, list_files, explicit schema, inline countdown, and gra
     expect(resolveMaxTurnsForRole(config.budget, 'poc_verifier')).toBe(80);
     expect(resolveMaxTurnsForRole(config.budget, 'patch_author')).toBe(25);
     expect(resolveMaxTurnsForRole(config.budget, 'patch_reviewer')).toBe(15);
-    expect(resolveMaxTurnsForRole(config.budget, 'sast_triage')).toBe(20);
+    expect(resolveMaxTurnsForRole(config.budget, 'sast_triage')).toBe(30);
     expect(resolveMaxTurnsForRole(config.budget, 'brief_architect')).toBe(20);
 
     const stripped = {
@@ -605,4 +606,307 @@ describe('Turn budgeting, list_files, explicit schema, inline countdown, and gra
     expect(res2.turns).toBe(1);
     store2.close();
   });
+
+  test('transient turn retry, non-retryable stop, wall-clock 70%/88% warnings, concurrency limiter, and session rollback', async () => {
+    const repo = makeTempDir('shrike-resilience-repo-');
+    writeFileSync(join(repo, 'app.ts'), 'export function pay() { return true; }\n');
+    const { config } = loadConfig(EXAMPLE_CONFIG);
+    const bus = new ToolBus();
+
+    // 1. Transient retryable error recovers on attempt 2 without burning extra turns
+    const store1 = new RunStore(makeTempDir('shrike-retry-r1-'), 'retry-1');
+    let attempts1 = 0;
+    const events = new ShrikeEventBus();
+    const session1: AgentSession = {
+      sessionId: 'sr1',
+      providerId: 'mock',
+      modelId: 'mock',
+      policyZone: 'defensive_frontier',
+      async *send(_input, onResponse) {
+        attempts1 += 1;
+        onResponse?.(attempts1 === 1 ? 504 : 200, new Headers({
+          'x-ratelimit-limit-requests': '20',
+          'x-ratelimit-remaining-requests': '0',
+          'set-cookie': 'private-test-value',
+        }));
+        if (attempts1 === 1) {
+          yield {
+            type: 'error',
+            payload: { message: 'total_timeout', retryable: true },
+            timestampMs: Date.now(),
+          };
+          return;
+        }
+        yield {
+          type: 'tool_call',
+          payload: {
+            id: 'ok1',
+            name: 'agent_finish',
+            argumentsRaw: '{}',
+            parsedArguments: { summary: 'recovered after timeout' },
+          },
+          timestampMs: Date.now(),
+        };
+        yield { type: 'done', payload: { finishReason: 'tool_calls', text: '' }, timestampMs: Date.now() };
+      },
+      async cancel() {},
+      async close() {},
+    };
+    const r1 = await runAgentLoop({
+      session: session1,
+      eventBus: events,
+      initialInput: 'audit app.ts',
+      toolBus: bus,
+      toolContext: {
+        repoRoot: repo,
+        runStore: store1,
+        units: [],
+        agentId: 'a-retry-ok',
+        agentName: 'auditor',
+        role: 'auditor_deep',
+        isRoot: false,
+      },
+      router: new ModelRouter(config),
+      maxTurns: 5,
+      maxTransientTurnRetries: 2,
+      retryBackoffBaseMs: 2,
+      retryBackoffMaxMs: 1,
+    });
+    expect(attempts1).toBe(2);
+    const responses = events.history().filter((ev) => ev.type === 'provider:response');
+    expect(responses).toHaveLength(2);
+    expect(responses[0]).toMatchObject({ status: 504, requestLimit: 20, remainingRequests: 0 });
+    expect(JSON.stringify(responses)).not.toContain('private-test-value');
+    expect(events.history().some((ev) => ev.type === 'agent:text' && ev.retryAttempt === 1)).toBe(true);
+    expect(events.history().find((ev) => ev.type === 'agent:text' && ev.retryAttempt === 1)).toMatchObject({
+      text: '[retry 1/2] transient turn error (total_timeout); retrying in 1ms',
+    });
+    expect(r1.completed).toBe(true);
+    expect(r1.stopReason).toBe('completed_by_tool');
+    expect(r1.turns).toBe(1);
+    store1.close();
+
+    // 2. Non-retryable & quota-exhausted errors do NOT retry
+    for (const payload of [
+      { message: 'HTTP 401 unauthorized', retryable: false },
+      { message: 'HTTP 402 quota exceeded', retryable: true, quotaExhausted: true },
+    ]) {
+      const st = new RunStore(makeTempDir('shrike-noretry-'), 'nr');
+      let count = 0;
+      const s: AgentSession = {
+        sessionId: 'snr',
+        providerId: 'mock',
+        modelId: 'mock',
+        policyZone: 'defensive_frontier',
+        async *send() {
+          count += 1;
+          yield { type: 'error', payload, timestampMs: Date.now() };
+        },
+        async cancel() {},
+        async close() {},
+      };
+      const rr = await runAgentLoop({
+        session: s,
+        initialInput: 'audit',
+        toolBus: bus,
+        toolContext: {
+          repoRoot: repo,
+          runStore: st,
+          units: [],
+          agentId: 'a-nr',
+          agentName: 'auditor',
+          role: 'auditor_deep',
+          isRoot: false,
+        },
+        router: new ModelRouter(config),
+        maxTurns: 5,
+        maxTransientTurnRetries: 2,
+        retryBackoffBaseMs: 0,
+      });
+      expect(count).toBe(1);
+      expect(rr.completed).toBe(false);
+      expect(rr.stopReason).toBe('error');
+      st.close();
+    }
+
+    // 3. Wall-clock 70%/88% warning gets injected before hitting hard wall-clock fuse
+    const store3 = new RunStore(makeTempDir('shrike-wcwarn-'), 'wcw');
+    const seenWcInputs: AgentInputMessage[] = [];
+    let wcTurn = 0;
+    const session3: AgentSession = {
+      sessionId: 'swcw',
+      providerId: 'mock',
+      modelId: 'mock',
+      policyZone: 'defensive_frontier',
+      async *send(input) {
+        seenWcInputs.push(input);
+        wcTurn += 1;
+        if (wcTurn === 1) {
+          await Bun.sleep(50);
+          yield {
+            type: 'tool_call',
+            payload: { id: 'l1', name: 'list_files', argumentsRaw: '{}', parsedArguments: {} },
+            timestampMs: Date.now(),
+          };
+        } else {
+          yield {
+            type: 'tool_call',
+            payload: { id: 'f1', name: 'agent_finish', argumentsRaw: '{}', parsedArguments: { summary: 'wrapped' } },
+            timestampMs: Date.now(),
+          };
+        }
+        yield { type: 'done', payload: { finishReason: 'tool_calls', text: '' }, timestampMs: Date.now() };
+      },
+      async cancel() {},
+      async close() {},
+    };
+    const r3 = await runAgentLoop({
+      session: session3,
+      initialInput: 'audit',
+      toolBus: bus,
+      toolContext: {
+        repoRoot: repo,
+        runStore: store3,
+        units: [],
+        agentId: 'a-wcw',
+        agentName: 'auditor',
+        role: 'auditor_deep',
+        isRoot: false,
+      },
+      router: new ModelRouter(config),
+      maxTurns: 20,
+      maxWallClockSec: 0.06,
+    });
+    expect(r3.completed).toBe(true);
+    expect(seenWcInputs[1]?.role).toBe('tool_result');
+    if (seenWcInputs[1]?.role === 'tool_result') {
+      expect(seenWcInputs[1].content).toContain('Wall-clock budget reached');
+    }
+    store3.close();
+
+    // 4. Concurrency limiter caps simultaneous specialist workers at budget.maxConcurrentAgents
+    const concRepo = makeTempDir('shrike-conc-repo-');
+    mkdirSync(join(concRepo, 'routes'), { recursive: true });
+    writeFileSync(
+      join(concRepo, 'routes/a.ts'),
+      'export function handlePayA() { return 1; }\n',
+    );
+    writeFileSync(
+      join(concRepo, 'routes/b.ts'),
+      'export function handleOrderB() { return 2; }\n',
+    );
+    const concCfg = structuredClone(config);
+    concCfg.budget.maxConcurrentAgents = 2;
+    let activeWorkers = 0;
+    let peakWorkers = 0;
+    const concRt: AgentRuntime = {
+      kind: 'openai_compat',
+      async healthCheck() {
+        return { ok: true, latencyMs: 1 };
+      },
+      async spawnSession(spec: SessionSpec): Promise<AgentSession> {
+        activeWorkers += 1;
+        peakWorkers = Math.max(peakWorkers, activeWorkers);
+        return {
+          sessionId: `c-${spec.agentId}`,
+          providerId: 'mock',
+          modelId: spec.modelId,
+          policyZone: spec.policyZone,
+          async *send() {
+            await Bun.sleep(25);
+            yield {
+              type: 'tool_call',
+              payload: { id: 'fin', name: 'agent_finish', argumentsRaw: '{}', parsedArguments: { summary: 'ok' } },
+              timestampMs: Date.now(),
+            };
+            yield { type: 'done', payload: { finishReason: 'tool_calls', text: '' }, timestampMs: Date.now() };
+          },
+          async cancel() {},
+          async close() {
+            activeWorkers -= 1;
+          },
+        };
+      },
+    };
+    const concRouter = new ModelRouter(concCfg, {
+      openai_compat: concRt,
+      'direct_api:openai': concRt,
+      'direct_api:anthropic': concRt,
+      harness_acp: concRt,
+      harness_jsonrpc: concRt,
+    });
+    const concRes = await runAuditPipeline({
+      targetPath: concRepo,
+      config: concCfg,
+      router: concRouter,
+      runsDir: makeTempDir('shrike-conc-runs-'),
+      verifyMode: 'static-only',
+      mode: 'deep',
+      forceDeep: true,
+    });
+    expect(concRes.meta.status).toBe('completed');
+    expect(peakWorkers).toBeGreaterThanOrEqual(1);
+    expect(peakWorkers).toBeLessThanOrEqual(2);
+
+    // 5. OpenAICompatSession rolls back pushed input on error so retry never duplicates user message
+    const seenBodies: Array<Array<{ role: string; content: string }>> = [];
+    let reqCount = 0;
+    const server = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      async fetch(req) {
+        reqCount += 1;
+        const body = (await req.json()) as { messages: Array<{ role: string; content: string }> };
+        seenBodies.push(body.messages);
+        if (reqCount === 1) {
+          return new Response('server error', { status: 500 });
+        }
+        return Response.json({
+          choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 5, completion_tokens: 2 },
+        });
+      },
+    });
+    try {
+      const rt = new OpenAICompatRuntime(
+        {
+          test_oai: {
+            runtime: 'openai_compat',
+            baseUrl: `http://127.0.0.1:${server.port}/v1`,
+            policyZone: 'defensive_frontier',
+            billing: 'self_hosted',
+            capabilities: { disableStreamingFallback: false },
+          },
+        },
+        'openai_compat',
+      );
+      const sess = await rt.spawnSession({
+        providerId: 'test_oai',
+        runId: 'rb',
+        agentId: 'rb-1',
+        role: 'auditor_deep',
+        modelId: 'mock',
+        policyZone: 'defensive_frontier',
+        effort: 'low',
+        systemPrompt: 'sys',
+        allowedTools: [],
+        workspacePath: repo,
+        workspaceMode: 'readonly',
+      });
+      const evs1: AgentTurnEvent[] = [];
+      const statuses: number[] = [];
+      const observe = (status: number) => { statuses.push(status); };
+      for await (const e of sess.send({ role: 'user', content: 'hello once' }, observe)) evs1.push(e);
+      expect(evs1.some((e) => e.type === 'error')).toBe(true);
+
+      const evs2: AgentTurnEvent[] = [];
+      for await (const e of sess.send({ role: 'user', content: 'hello once' }, observe)) evs2.push(e);
+      expect(statuses).toEqual([500, 200]);
+      expect(evs2.some((e) => e.type === 'done')).toBe(true);
+      const retryUsers = (seenBodies[1] ?? []).filter((m) => m.role === 'user');
+      expect(retryUsers).toHaveLength(1);
+    } finally {
+      server.stop(true);
+    }
+  }, 20_000);
 });

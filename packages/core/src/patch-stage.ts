@@ -85,7 +85,8 @@ export async function runPatchAndBlindReviewStage(opts: {
         verificationSummary: finding.verificationSummary,
       };
 
-      await runAgentLoop({
+      try {
+        await runAgentLoop({
         session: authorSession,
         initialInput: `Prepare a minimal defensive patch for this finding in the isolated worktree and run checks:\n\n${JSON.stringify(sanitizedFinding, null, 2)}`,
         toolBus: opts.toolBus,
@@ -107,10 +108,13 @@ export async function runPatchAndBlindReviewStage(opts: {
         maxBudgetUsd: opts.config.budget.maxUsd,
         maxWallClockSec: opts.config.budget.maxWallClockSecPerAgent,
         submitGraceTurns: opts.config.budget.submitGraceTurns,
+        retryConfig: () => opts.router.config.retry,
         eventBus: opts.eventBus,
         runId: opts.runId,
-      });
-      await authorSession.close();
+        });
+      } finally {
+        await authorSession.close();
+      }
       opts.coordinator.setStatus(authorId, 'completed');
 
       const { diff, sha256 } = await wt.exportDiff();
@@ -171,7 +175,8 @@ export async function runPatchAndBlindReviewStage(opts: {
       let capturedReview: PatchReview | null = null;
       const reviewMessagesStart = opts.runStore.listMessages(reviewerId).length;
 
-      await runAgentLoop({
+      try {
+        await runAgentLoop({
         session: reviewerSession,
         initialInput: renderBlindReviewPrompt({
           finding,
@@ -199,10 +204,13 @@ export async function runPatchAndBlindReviewStage(opts: {
         maxBudgetUsd: opts.config.budget.maxUsd,
         maxWallClockSec: opts.config.budget.maxWallClockSecPerAgent,
         submitGraceTurns: opts.config.budget.submitGraceTurns,
+        retryConfig: () => opts.router.config.retry,
         eventBus: opts.eventBus,
         runId: opts.runId,
-      });
-      await reviewerSession.close();
+        });
+      } finally {
+        await reviewerSession.close();
+      }
 
       // Extract submitted review from reviewer tool_result log
       const msgs = opts.runStore.listMessages(reviewerId).slice(reviewMessagesStart);

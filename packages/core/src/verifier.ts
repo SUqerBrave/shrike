@@ -18,7 +18,7 @@ import {
   type VerificationTicket,
 } from '@shrike/schema';
 import type { RunStore } from '@shrike/store';
-import { runAgentLoop } from './agent-loop';
+import { runAgentLoop, type AgentLoopResult } from './agent-loop';
 import type { AgentCoordinator } from './coordinator';
 import type { ShrikeEventBus } from './events';
 
@@ -288,7 +288,9 @@ export async function runDynamicVerificationStage(opts: {
         workspaceMode: 'readonly',
       });
 
-      const loopRes = await runAgentLoop({
+      let loopRes: AgentLoopResult;
+      try {
+        loopRes = await runAgentLoop({
         session,
         initialInput: `Verify this ticket strictly inside the sandbox and call submit_verification_result:\n\n${JSON.stringify(ticket, null, 2)}`,
         toolBus: opts.toolBus,
@@ -312,10 +314,13 @@ export async function runDynamicVerificationStage(opts: {
         maxBudgetUsd: null,
         maxWallClockSec: opts.config.budget.maxWallClockSecPerAgent,
         submitGraceTurns: opts.config.budget.submitGraceTurns,
+        retryConfig: () => opts.router.config.retry,
         eventBus: opts.eventBus,
         runId: opts.runId,
-      });
-      await session.close();
+        });
+      } finally {
+        await session.close();
+      }
 
       const recorded = opts.runStore
         .listVerifications()

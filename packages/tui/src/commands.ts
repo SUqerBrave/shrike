@@ -8,7 +8,7 @@ export const SLASH_COMMANDS: readonly SlashCommandDef[] = [
   { name: '/audit', args: '[path] [--verify auto|dynamic|static-only] [--deep]', description: '启动白盒代码审计（--deep 强制全量直入 auditor_deep）' },
   { name: '/login', args: '[provider]', description: '登录或切换 LLM 订阅 / API Provider（凭据仅存 ~/.shrike/auth.db）' },
   { name: '/logout', args: '[provider]', description: '注销已保存的 Provider 凭据' },
-  { name: '/requests', description: '查看本次运行的并发、重试、HTTP 错误和剩余请求额度' },
+  { name: '/requests', description: '查看统计并调整 Provider 限流、重试与恢复策略（s 保存）' },
   { name: '/pause', description: '保存并暂停会话视图（Ctrl+Z），后台任务继续运行' },
   { name: '/resume', args: '[ID]', description: '恢复会话视图或选择历史记录' },
   { name: '/sessions', args: '[搜索词]', description: '浏览已保存的会话与运行日志' },

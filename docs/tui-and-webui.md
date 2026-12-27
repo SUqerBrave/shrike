@@ -18,10 +18,11 @@ Shrike 采用 **事件驱动控制面（Event-Driven Control Plane）**，将审
 3. **动态 Dock HUD（运行期按需出现）**：
    - 空闲时完全隐藏，保持屏幕极简；仅在审计或评测运行期间出现在输入框上方（动画 Spinner + 阶段 + 活跃 Agent + 发现缺陷数 + 耗时）。
 4. **居中悬浮 Overlays（`Esc` 秒回输入框）**：
-   - **`Ctrl+P` / `/models` — Model Hub 悬浮窗**（`Tab` / `←/→` 切换 3 个子视图）：
+   - **`Ctrl+P` / `/models` — Model Hub 悬浮窗**（`Tab` 切换 4 个子视图；非 Requests 视图也可用 `←/→`）：
      - **`Roles (7)`**：`↑/↓` 选角色、`Enter` 打开 **可模糊搜索 + 支持直接输入 `<provider>/<model>` 的同域选择器**、`e` 切换 `effort`、`t` 实测连通、`s` 校验 PolicyZone 并保存。
      - **`Providers`**：实时显示 `AUTH:STORED` / `AUTH:OAUTH` / `ENV` / `CLI` / `UNAUTH` 状态；`l` 打开登录向导、`x` 注销已存凭据、`Enter` 内联修改字段（`baseUrl` / `apiKeyEnv` / `command`）、`a` 直接新增本地 `openai_compat` Provider。
      - **`Presets (4)`**：一键应用 `hybrid-byos` / `direct-api` / `max-quality` / `budget-saver`。
+     - **`Requests`**：查看 HTTP/retry/额度统计；`↑/↓` 选择设置，`←/→` 调整，`PgUp/PgDn` 滚动统计，`s` 保存。Agent/PoC 上限在**下次审计**生效；每 Provider 在途请求限制与 retry/fallback 策略由当前运行的**后续请求和恢复决策**读取。面板还会显示跨进程协调 daemon 状态（PID、在途/等待数，或不可用时回退本进程）。
    - **`Ctrl+O` / `/findings` — 缺陷与前置条件确认窗**（`p` 设为 `protected` / `u` 设为 `unprotected`）。
    - **`Ctrl+B` / `/bench` — 评测中心**（`r` 直接实跑 `golden-appsec` `static-baseline`）。
    - **`Ctrl+G` / `/agents` — 实时 Agent 拓扑树**。
@@ -42,7 +43,8 @@ shrike tui -t ./my-repo             # 指定目标工作目录
 | `/audit [path] [--deep]` | — | 启动白盒审计（`--deep` 跳过分诊层直入 `auditor_deep`） |
 | `/login [provider]` | `l`（Providers 内） | 打开 Provider 登录向导（区域/协议选择、掩码输入、`/models` 验活，存 `~/.shrike/auth.db`） |
 | `/logout [provider]` | `x`（Providers 内） | 注销已保存的 Provider 凭据 |
-| `/models` | `Ctrl+P` | 打开 Model Hub（Roles / Providers / Presets） |
+| `/models` | `Ctrl+P` | 打开 Model Hub（Roles / Providers / Presets / Requests） |
+| `/requests` | — | 查看请求统计并调整 Provider 限流、重试与恢复策略；`s` 保存 |
 | `/discover [provider]` | `r`（Model Hub 内） | 实时调用各 Provider `/models`（或 Anthropic `/v1/models`）拉取真实可用模型并缓存至 `~/.shrike/model-cache.json` |
 | `/findings` | `Ctrl+O` | 打开缺陷详情与前置条件确认窗 |
 | `/bench [run]` | `Ctrl+B` | 打开评测汇总（加 `run` 立即运行 `static-baseline`） |

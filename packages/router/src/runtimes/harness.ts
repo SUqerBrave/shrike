@@ -1,5 +1,6 @@
 import type { ProviderConfig } from '@shrike/schema';
 import type {
+  AgentHistoryEntry,
   AgentInputMessage,
   AgentRuntime,
   AgentSession,
@@ -84,6 +85,7 @@ class HarnessSubprocessSession implements AgentSession {
   readonly providerId: string;
   readonly modelId: string;
   readonly policyZone;
+  readonly signal?: AbortSignal;
   readonly launchPlan: HarnessLaunchPlan;
   private readonly spec: SessionSpec;
   private activeProc: ReturnType<typeof Bun.spawn> | null = null;
@@ -93,6 +95,7 @@ class HarnessSubprocessSession implements AgentSession {
     this.providerId = providerId;
     this.modelId = spec.modelId;
     this.policyZone = spec.policyZone;
+    this.signal = spec.signal;
     this.spec = spec;
     this.launchPlan = launchPlan;
   }
@@ -191,6 +194,14 @@ class HarnessSubprocessSession implements AgentSession {
         timestampMs: Date.now(),
       };
     }
+  }
+
+  exportHistory(): readonly AgentHistoryEntry[] {
+    return [];
+  }
+
+  importHistory(_history: readonly AgentHistoryEntry[]): void {
+    // Harness processes do not retain cross-request history.
   }
 
   async cancel(): Promise<void> {

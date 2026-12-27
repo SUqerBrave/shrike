@@ -458,13 +458,91 @@ describe('OMP-style @shrike/tui helpers, composer, overlays, and Model Hub', () 
       expect(frame).toContain('失败 1 (429: 1, 403: 0)');
       expect(frame).toMatch(/2\s+2\s+0\s+1\s+0\/20\s+mock\/example/);
       bus.emit({ type: 'provider:response', status: 200, providerId: 'dtmaas_fast', modelId: 'deepseek-v4.1-flash-1214' });
-      expect(stripAnsi(renderFrame(ctrl.state, 80, 16))).toContain('dtmaas_fast/deepseek-v4.1-flash-1214');
+      expect(stripAnsi(renderFrame(ctrl.state, 80, 28))).toContain('dtmaas_fast/deepseek-v4.1-flash-1214');
+      const concurrency = ctrl.state.config.budget.maxConcurrentAgents;
       await ctrl.handleKey({ name: 'left', raw: '' });
-      expect(ctrl.state.modelHubTab).toBe('presets');
-      await ctrl.handleKey({ name: 'tab', raw: '\t' });
+      expect(ctrl.state.config.budget.maxConcurrentAgents).toBe(concurrency - 1);
+      expect(ctrl.state.modelHubTab).toBe('requests');
+      for (let i = 0; i < 4; i++) await ctrl.handleKey({ name: 'tab', raw: '\t' });
       expect(ctrl.state.modelHubTab).toBe('requests');
       bus.emit(start);
       expect(ctrl.state.requestStats.size).toBe(0);
+    } finally {
+      ctrl.dispose();
+    }
+  });
+
+  test('/requests edits provider limits and recovery policy, enforces minima, and saves them', async () => {
+    const dir = makeTempDir('shrike-request-settings-');
+    const cfgPath = join(dir, 'config.yml');
+    const ctrl = new TuiController({ configPath: cfgPath, targetPath: REPO_ROOT });
+    try {
+      await ctrl.executeCommand('/requests');
+      const activeConfig = ctrl.state.config;
+      for (let i = 0; i < 10; i++) await ctrl.handleKey({ name: 'left', raw: '' });
+      expect(ctrl.state.config.budget.maxConcurrentAgents).toBe(1);
+      expect(activeConfig.budget.maxConcurrentAgents).toBe(5);
+      await ctrl.handleKey({ name: 'right', raw: '' });
+      expect(ctrl.state.config.budget.maxConcurrentAgents).toBe(2);
+
+      await ctrl.handleKey({ name: 'down', raw: '' });
+      for (let i = 0; i < 5; i++) await ctrl.handleKey({ name: 'left', raw: '' });
+      expect(ctrl.state.config.retry.maxAttemptsPerModel).toBe(1);
+      await ctrl.handleKey({ name: 'right', raw: '' });
+      expect(ctrl.state.config.retry.maxAttemptsPerModel).toBe(2);
+
+      await ctrl.handleKey({ name: 'down', raw: '' });
+      for (let i = 0; i < 11; i++) await ctrl.handleKey({ name: 'left', raw: '' });
+      expect(ctrl.state.config.retry.backoffBaseMs).toBe(0);
+      await ctrl.handleKey({ name: 'right', raw: '' });
+      expect(ctrl.state.config.retry.backoffBaseMs).toBe(100);
+
+      await ctrl.handleKey({ name: 'down', raw: '' });
+      await ctrl.handleKey({ name: 'left', raw: '' });
+      expect(ctrl.state.config.retry.backoffMaxMs).toBe(14500);
+      await ctrl.handleKey({ name: 'down', raw: '' });
+      await ctrl.handleKey({ name: 'left', raw: '' });
+      expect(ctrl.state.config.retry.pauseOnQuotaExhausted).toBe(false);
+      await ctrl.handleKey({ name: 'down', raw: '' });
+      await ctrl.handleKey({ name: 'left', raw: '' });
+      expect(ctrl.state.config.retry.maxWaitMs).toBe(295000);
+      await ctrl.handleKey({ name: 'down', raw: '' });
+      await ctrl.handleKey({ name: 'right', raw: '' });
+      expect(ctrl.state.config.sandbox.raceBurst.maxConcurrency).toBe(31);
+      await ctrl.handleKey({ name: 'down', raw: '' });
+      const providerId = [...new Set([
+        ...Object.keys(ctrl.state.config.providers),
+        ...Object.keys(ctrl.state.config.requestLimits.maxInFlightRequests),
+      ])].sort()[0]!;
+      await ctrl.handleKey({ name: 'right', raw: '' });
+      expect(ctrl.state.config.requestLimits.maxInFlightRequests[providerId]).toBe(1);
+      await ctrl.handleKey({ name: 'right', raw: '' });
+      expect(ctrl.state.config.requestLimits.maxInFlightRequests[providerId]).toBe(2);
+      await ctrl.handleKey({ name: 'left', raw: '' });
+      await ctrl.handleKey({ name: 'left', raw: '' });
+      expect(ctrl.state.config.requestLimits.maxInFlightRequests[providerId]).toBeUndefined();
+      await ctrl.handleKey({ name: 'right', raw: '' });
+      expect(ctrl.state.config.requestLimits.maxInFlightRequests[providerId]).toBe(1);
+
+      const frame = stripAnsi(renderFrame(ctrl.state, 110, 32));
+      expect(frame).toContain('Provider 限流和 retry 由后续请求/恢复决策读取');
+      expect(frame).toContain('跨进程协调');
+      expect(frame).toContain('仅本进程');
+      expect(frame).toContain('*unsaved');
+      expect(ctrl.state.statusNotice).toContain('按 s 保存');
+      await ctrl.handleKey({ name: 'char', char: 's', raw: 's' });
+      const saved = loadConfigFromYamlString(readFileSync(cfgPath, 'utf8'));
+      expect(saved.budget.maxConcurrentAgents).toBe(2);
+      expect(saved.retry).toMatchObject({
+        maxAttemptsPerModel: 2,
+        backoffBaseMs: 100,
+        backoffMaxMs: 14500,
+        pauseOnQuotaExhausted: false,
+        maxWaitMs: 295000,
+      });
+      expect(saved.sandbox.raceBurst.maxConcurrency).toBe(31);
+      expect(saved.requestLimits.maxInFlightRequests[providerId]).toBe(1);
+      expect(ctrl.state.configDirty).toBe(false);
     } finally {
       ctrl.dispose();
     }

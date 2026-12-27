@@ -8,6 +8,7 @@ import {
   repairToolArguments,
 } from '../turn-guard';
 import type {
+  AgentHistoryEntry,
   AgentInputMessage,
   AgentRuntime,
   AgentSession,
@@ -75,6 +76,19 @@ function isQuotaError(status: number, body: string): boolean {
 
 function stripCachePoint(prompt: string, marker = '<cache_point>'): string {
   return prompt.split(marker).join('').trim();
+}
+
+function cloneHistoryEntry(entry: AgentHistoryEntry): AgentHistoryEntry {
+  if (entry.role === 'assistant') {
+    return {
+      ...entry,
+      toolCalls: entry.toolCalls.map((call) => ({ ...call })),
+    };
+  }
+  if (entry.role === 'tool_results') {
+    return { ...entry, results: entry.results.map((result) => ({ ...result })) };
+  }
+  return { ...entry };
 }
 
 export class OpenAICompatRuntime implements AgentRuntime {
@@ -152,12 +166,15 @@ export class OpenAICompatRuntime implements AgentRuntime {
   async spawnSession(spec: SessionSpec & { providerId: string }): Promise<AgentSession> {
     const provider = this.getProvider(spec.providerId);
     const caps: ProviderCapabilities = provider.capabilities ?? {};
-    const auth = resolveProviderAuth(spec.providerId, provider, this.authStore);
+    const auth = resolveProviderAuth(spec.providerId, provider, this.authStore, {
+      credentialId: spec.credentialId,
+    });
     const baseUrl = this.resolveBaseUrl(provider, auth.baseUrl);
     return new OpenAICompatSession({
       providerId: spec.providerId,
       baseUrl,
       apiKey: auth.apiKey,
+      credentialId: auth.credentialId,
       spec,
       capabilities: caps,
       defaultTimeoutSec: provider.timeoutSec ?? 240,
@@ -170,14 +187,17 @@ class OpenAICompatSession implements AgentSession {
   readonly providerId: string;
   readonly modelId: string;
   readonly policyZone;
+  readonly credentialId?: number;
+  readonly signal?: AbortSignal;
   private readonly baseUrl: string;
   private readonly apiKey: string;
   private readonly spec: SessionSpec;
   private readonly caps: ProviderCapabilities;
   private readonly defaultTimeoutSec: number;
   private readonly messages: OpenAIMessage[] = [];
+  private readonly history: AgentHistoryEntry[] = [];
   private readonly reasoningReplay: ReasoningReplayState;
-  private readonly idRewriter: ToolCallIdRewriter;
+  private idRewriter: ToolCallIdRewriter;
   private readonly spillManager?: OutputSpillManager;
   private activeAbort?: AbortController;
 
@@ -185,6 +205,7 @@ class OpenAICompatSession implements AgentSession {
     providerId: string;
     baseUrl: string;
     apiKey: string;
+    credentialId?: number;
     spec: SessionSpec;
     capabilities: ProviderCapabilities;
     defaultTimeoutSec: number;
@@ -193,6 +214,8 @@ class OpenAICompatSession implements AgentSession {
     this.providerId = opts.providerId;
     this.modelId = opts.spec.modelId;
     this.policyZone = opts.spec.policyZone;
+    this.credentialId = opts.credentialId;
+    this.signal = opts.spec.signal;
     this.baseUrl = opts.baseUrl;
     this.apiKey = opts.apiKey;
     this.spec = opts.spec;
@@ -215,8 +238,7 @@ class OpenAICompatSession implements AgentSession {
     }
   }
 
-  async *send(input: AgentInputMessage, onResponse?: ResponseObserver): AsyncIterable<AgentTurnEvent> {
-    const prevMsgLen = this.messages.length;
+  private appendInput(input: AgentInputMessage): void {
     if (input.role === 'user') {
       this.messages.push({ role: 'user', content: input.content });
     } else if (input.role === 'tool_result') {
@@ -242,6 +264,13 @@ class OpenAICompatSession implements AgentSession {
         });
       }
     }
+    this.history.push(input);
+  }
+
+  async *send(input: AgentInputMessage, onResponse?: ResponseObserver): AsyncIterable<AgentTurnEvent> {
+    const prevMsgLen = this.messages.length;
+    const prevHistoryLen = this.history.length;
+    this.appendInput(input);
 
     this.idRewriter.nextTurn();
     const started = Date.now();
@@ -278,6 +307,7 @@ class OpenAICompatSession implements AgentSession {
       }
     } catch (err) {
       this.messages.length = prevMsgLen;
+      this.history.length = prevHistoryLen;
       const message = err instanceof Error ? err.message : String(err);
       yield {
         type: 'error',
@@ -501,6 +531,7 @@ class OpenAICompatSession implements AgentSession {
         : {}),
     };
     this.messages.push(assistantMessage);
+    this.history.push({ role: 'assistant', content: text, toolCalls: kept });
 
     for (const call of kept) {
       yield { type: 'tool_call', payload: call, timestampMs: Date.now() };
@@ -522,6 +553,40 @@ class OpenAICompatSession implements AgentSession {
       payload: { finishReason, text },
       timestampMs: Date.now(),
     };
+  }
+
+  exportHistory(): readonly AgentHistoryEntry[] {
+    return this.history.map(cloneHistoryEntry);
+  }
+
+  importHistory(history: readonly AgentHistoryEntry[]): void {
+    const imported = history.map(cloneHistoryEntry);
+    const systemMessages = this.messages.filter((message) => message.role === 'system');
+    this.messages.length = 0;
+    this.messages.push(...systemMessages);
+    this.history.length = 0;
+    this.reasoningReplay.reset();
+    this.idRewriter = new ToolCallIdRewriter(this.caps.rewriteToolCallIds ?? true);
+    for (const entry of imported) {
+      if (entry.role !== 'assistant') {
+        this.appendInput(entry);
+        continue;
+      }
+      this.messages.push({
+        role: 'assistant',
+        content: entry.content || null,
+        ...(entry.toolCalls.length > 0
+          ? {
+              tool_calls: entry.toolCalls.map((call) => ({
+                id: call.id,
+                type: 'function' as const,
+                function: { name: call.name, arguments: call.argumentsRaw },
+              })),
+            }
+          : {}),
+      });
+      this.history.push(entry);
+    }
   }
 
   async cancel(): Promise<void> {

@@ -1,4 +1,4 @@
-import { ModelRouter, loadConfig } from '@shrike/router';
+import { ModelRouter, loadConfig, resolveCoordinationRoot } from '@shrike/router';
 import { ModelRoleNameSchema, type ModelRole } from '@shrike/schema';
 
 function getFlagValue(args: string[], flag: string): string | undefined {
@@ -31,7 +31,9 @@ export async function runRouterCommand(args: string[]): Promise<number> {
 
   try {
     const { config, path } = loadConfig(configPath);
-    const router = new ModelRouter(config);
+    const router = new ModelRouter(config, undefined, {
+      coordinationKey: resolveCoordinationRoot(path),
+    });
     const reports = await router.testRoles({ role, live });
 
     if (asJson) {

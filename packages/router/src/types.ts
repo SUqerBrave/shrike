@@ -27,6 +27,7 @@ export interface SessionSpec {
   readonly policyZone: PolicyZone;
   readonly effort: EffortLevel;
   readonly modelId: string;
+  readonly credentialId?: number;
   readonly systemPrompt: string;
   readonly cachePointMarker?: string;
   readonly mcpEndpoint?: McpEndpointSpec;
@@ -78,12 +79,39 @@ export type AgentInputMessage =
       }[];
     };
 
+export type AgentHistoryEntry =
+  | AgentInputMessage
+  | {
+      readonly role: 'assistant';
+      readonly content: string;
+      readonly toolCalls: readonly ToolCallPayload[];
+    };
+
+export interface SessionRecoveryContext {
+  readonly message: string;
+  readonly status?: number;
+  readonly quotaExhausted: boolean;
+  readonly cooldownMs: number;
+}
+
+export interface AgentSessionRecovery {
+  readonly kind: 'credential' | 'model';
+  readonly fromRef: string;
+  readonly toRef: string;
+}
+
 export interface AgentSession {
   readonly sessionId: string;
   readonly providerId: string;
   readonly modelId: string;
   readonly policyZone: PolicyZone;
+  readonly credentialId?: number;
+  readonly signal?: AbortSignal;
   send(input: AgentInputMessage, onResponse?: ResponseObserver): AsyncIterable<AgentTurnEvent>;
+  exportHistory?(): readonly AgentHistoryEntry[];
+  importHistory?(history: readonly AgentHistoryEntry[]): void;
+  recover?(context: SessionRecoveryContext): Promise<AgentSessionRecovery | undefined>;
+  restorePrimary?(): Promise<AgentSessionRecovery | undefined>;
   cancel(mode?: 'after_turn' | 'immediate'): Promise<void>;
   close(): Promise<void>;
 }

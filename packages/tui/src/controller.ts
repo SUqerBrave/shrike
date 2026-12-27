@@ -23,6 +23,7 @@ import {
   loadConfigFromYamlString,
   maskSecret,
   registerLoggedInProviderInConfig,
+  resolveCoordinationRoot,
   resolveProviderAuth,
   saveConfig,
   validateApiKeyEndpoint,
@@ -236,6 +237,7 @@ export class TuiController {
       modelHubTab: 'roles',
       requestStats: new Map(),
       requestOffset: 0,
+      selectedRequestSettingIdx: 0,
       selectedRoleIdx: 0,
       modelPickerOpen: false,
       modelSearchQuery: '',
@@ -713,6 +715,70 @@ export class TuiController {
     this.notify();
   }
 
+  private adjustRequestSetting(direction: -1 | 1): void {
+    const next = structuredClone(this.state.config);
+    let label: string;
+    let value: string;
+    switch (this.state.selectedRequestSettingIdx) {
+      case 0:
+        next.budget.maxConcurrentAgents = Math.max(1, next.budget.maxConcurrentAgents + direction);
+        label = 'Agent 并发上限';
+        value = String(next.budget.maxConcurrentAgents);
+        break;
+      case 1:
+        next.retry.maxAttemptsPerModel = Math.max(1, next.retry.maxAttemptsPerModel + direction);
+        label = '每模型总尝试次数';
+        value = String(next.retry.maxAttemptsPerModel);
+        break;
+      case 2:
+        next.retry.backoffBaseMs = Math.max(0, next.retry.backoffBaseMs + direction * 100);
+        label = 'Retry 基础退避';
+        value = `${next.retry.backoffBaseMs}ms`;
+        break;
+      case 3:
+        next.retry.backoffMaxMs = Math.max(1, next.retry.backoffMaxMs + direction * 500);
+        label = 'Retry 最大退避';
+        value = `${next.retry.backoffMaxMs}ms`;
+        break;
+      case 4:
+        next.retry.pauseOnQuotaExhausted = !next.retry.pauseOnQuotaExhausted;
+        label = '配额耗尽时暂停';
+        value = next.retry.pauseOnQuotaExhausted ? 'ON' : 'OFF';
+        break;
+      case 5:
+        next.retry.maxWaitMs = Math.max(0, next.retry.maxWaitMs + direction * 5000);
+        label = 'Retry 最长等待';
+        value = next.retry.maxWaitMs === 0 ? '不限' : `${next.retry.maxWaitMs}ms`;
+        break;
+      case 6:
+        next.sandbox.raceBurst.maxConcurrency = Math.max(1, next.sandbox.raceBurst.maxConcurrency + direction);
+        label = 'PoC 并发发包上限';
+        value = String(next.sandbox.raceBurst.maxConcurrency);
+        break;
+      default: {
+        const providerIds = [...new Set([
+          ...Object.keys(next.providers),
+          ...Object.keys(next.requestLimits.maxInFlightRequests),
+        ])].sort();
+        const providerId = providerIds[this.state.selectedRequestSettingIdx - 7]!;
+        const limits = next.requestLimits.maxInFlightRequests;
+        const current = limits[providerId];
+        if (direction > 0) limits[providerId] = (current ?? 0) + 1;
+        else if (current === 1) delete limits[providerId];
+        else if (current !== undefined) limits[providerId] = current - 1;
+        label = `${providerId} 在途请求`;
+        value = String(limits[providerId] ?? '∞');
+        break;
+      }
+    }
+    this.state.config = next;
+    this.state.configDirty = true;
+    const effective = this.state.selectedRequestSettingIdx === 0 || this.state.selectedRequestSettingIdx === 6
+      ? '下次审计生效'
+      : '后续请求/恢复决策生效';
+    this.state.statusNotice = `${label} → ${value}；${effective}（按 s 保存）`;
+  }
+
   private saveCurrentConfig(): void {
     try {
       validatePolicyZoneIsolation(this.state.config);
@@ -766,7 +832,11 @@ export class TuiController {
     this.state.statusNotice = 'Testing router connectivity & PolicyZone...';
     this.notify();
     try {
-      const router = new ModelRouter(this.state.config, undefined, { authStore: this.authStore });
+      const router = new ModelRouter(this.state.config, undefined, {
+        authStore: this.authStore,
+        getConfig: () => this.state.config,
+        coordinationKey: resolveCoordinationRoot(this.state.configPath),
+      });
       const reports = await router.testRoles({ live: true });
       const okCount = reports.filter((r) => r.isolationOk && r.primary.health?.ok).length;
       this.state.statusNotice = `Router test: ${okCount}/${reports.length} role endpoints healthy.`;
@@ -841,7 +911,11 @@ export class TuiController {
     this.notify();
 
     try {
-      const router = new ModelRouter(this.state.config, undefined, { authStore: this.authStore });
+      const router = new ModelRouter(this.state.config, undefined, {
+        authStore: this.authStore,
+        getConfig: () => this.state.config,
+        coordinationKey: resolveCoordinationRoot(this.state.configPath),
+      });
       const res = await runAuditPipeline({
         targetPath,
         config: this.state.config,
@@ -1304,7 +1378,7 @@ export class TuiController {
             '/login [provider]                       登录订阅或 API Provider（凭据存 ~/.shrike/auth.db）',
             '/logout [provider]                      选择账号退出，指定 Provider 时退出其全部账号',
             '/models (Ctrl+P)                        打开 Model Hub',
-            '/requests                               查看本次运行的 HTTP 响应、重试和额度',
+            '/requests                               查看统计并调整 Provider 限流、重试与恢复策略',
             '/pause (Ctrl+Z)                         保存并暂停会话视图，后台任务继续',
             '/resume [ID]                            恢复会话视图或选择历史记录',
             '/sessions [搜索词]                      浏览已保存的会话与运行日志',
@@ -1695,13 +1769,13 @@ export class TuiController {
       this.notify();
       return;
     }
-    if (key.name === 'tab' || key.name === 'right') {
+    if (key.name === 'tab' || (key.name === 'right' && this.state.modelHubTab !== 'requests')) {
       const idx = (MODEL_HUB_TABS.indexOf(this.state.modelHubTab) + 1) % MODEL_HUB_TABS.length;
       this.state.modelHubTab = MODEL_HUB_TABS[idx]!;
       this.notify();
       return;
     }
-    if (key.name === 'left') {
+    if (key.name === 'left' && this.state.modelHubTab !== 'requests') {
       const idx =
         (MODEL_HUB_TABS.indexOf(this.state.modelHubTab) - 1 + MODEL_HUB_TABS.length) %
         MODEL_HUB_TABS.length;
@@ -1710,9 +1784,24 @@ export class TuiController {
       return;
     }
     if (this.state.modelHubTab === 'requests') {
-      if (key.name === 'up') this.state.requestOffset = Math.max(0, this.state.requestOffset - 1);
-      if (key.name === 'down' && this.state.requestOffset + 1 < this.state.requestStats.size) {
-        this.state.requestOffset++;
+      if (key.name === 'up' || key.name === 'down') {
+        const delta = key.name === 'up' ? -1 : 1;
+        const count = 7 + new Set([
+          ...Object.keys(this.state.config.providers),
+          ...Object.keys(this.state.config.requestLimits.maxInFlightRequests),
+        ]).size;
+        this.state.selectedRequestSettingIdx = (this.state.selectedRequestSettingIdx + delta + count) % count;
+      } else if (key.name === 'left' || key.name === 'right') {
+        this.adjustRequestSetting(key.name === 'left' ? -1 : 1);
+      } else if (key.name === 'pageup' || key.name === 'pagedown') {
+        const delta = key.name === 'pageup' ? -5 : 5;
+        this.state.requestOffset = Math.max(
+          0,
+          Math.min(Math.max(0, this.state.requestStats.size - 1), this.state.requestOffset + delta),
+        );
+      } else if (key.char === 's') {
+        this.saveCurrentConfig();
+        return;
       }
       this.notify();
       return;

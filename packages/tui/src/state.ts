@@ -159,6 +159,7 @@ export interface TuiState {
   modelHubTab: ModelHubTab;
   requestStats: Map<string, ModelRequestStats>;
   requestOffset: number;
+  selectedRequestSettingIdx: number;
   selectedRoleIdx: number;
   modelPickerOpen: boolean;
   modelSearchQuery: string;

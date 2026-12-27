@@ -10,7 +10,12 @@ import {
   type ProviderConfig,
   type ShrikeConfig,
 } from '@shrike/schema';
-import type { AuthStore } from './auth-store';
+import { listProviderCredentialCandidates, type AuthStore } from './auth-store';
+import { ManagedAgentSession } from './managed-session';
+import { ProviderRequestLimiter, processProviderRequestLimiter } from './request-limiter';
+import { getProcessProviderSlotBroker, getProcessProviderSlotStatus } from './provider-slots-client';
+import type { ProviderSlotBroker, ProviderSlotBrokerStatus } from './provider-slots-protocol';
+import { calculateRetryBackoffDelayMs, waitForRetry } from './retry-policy';
 import { AnthropicApiRuntime } from './runtimes/anthropic-api';
 import { HarnessRuntime } from './runtimes/harness';
 import { OpenAICompatRuntime } from './runtimes/openai-compat';
@@ -100,17 +105,38 @@ export class CostLedger {
 }
 
 export class ModelRouter {
-  readonly config: ShrikeConfig;
   readonly ledger = new CostLedger();
+  private readonly initialConfig: ShrikeConfig;
+  private readonly liveConfig?: () => ShrikeConfig;
+  private readonly authStore?: AuthStore;
   private readonly runtimes: Map<string, AgentRuntime>;
+  private readonly requestLimiter: ProviderRequestLimiter;
+  private readonly slotBroker?: ProviderSlotBroker;
+  private readonly coordinationKey?: string;
+  private readonly cooldowns = new Map<string, number>();
 
   constructor(
     config: ShrikeConfig,
     customRuntimes?: Readonly<Record<string, AgentRuntime>>,
-    opts?: { authStore?: AuthStore },
+    opts?: {
+      authStore?: AuthStore;
+      getConfig?: () => ShrikeConfig;
+      requestLimiter?: ProviderRequestLimiter;
+      coordinationKey?: string;
+      slotBroker?: ProviderSlotBroker | false | null;
+    },
   ) {
     validatePolicyZoneIsolation(config);
-    this.config = config;
+    this.initialConfig = config;
+    this.liveConfig = opts?.getConfig;
+    this.authStore = opts?.authStore;
+    this.requestLimiter = opts?.requestLimiter ?? processProviderRequestLimiter;
+    this.coordinationKey = opts?.coordinationKey;
+    if (opts && 'slotBroker' in opts) {
+      this.slotBroker = opts.slotBroker || undefined;
+    } else if (opts?.coordinationKey) {
+      this.slotBroker = getProcessProviderSlotBroker(opts.coordinationKey);
+    }
     this.runtimes = new Map<string, AgentRuntime>([
       ['openai_compat', new OpenAICompatRuntime(config.providers, 'openai_compat', opts?.authStore)],
       ['direct_api:openai', new OpenAICompatRuntime(config.providers, 'direct_api', opts?.authStore)],
@@ -123,6 +149,18 @@ export class ModelRouter {
         this.runtimes.set(key, rt);
       }
     }
+  }
+
+  /** Current cross-process slot coordination status for UIs and diagnostics. */
+  getProviderSlotStatus(): ProviderSlotBrokerStatus {
+    if (this.slotBroker?.status) return this.slotBroker.status();
+    if (this.slotBroker) return { state: 'idle' };
+    if (this.coordinationKey) return getProcessProviderSlotStatus(this.coordinationKey);
+    return { state: 'disabled', detail: 'no coordination key' };
+  }
+
+  get config(): ShrikeConfig {
+    return this.liveConfig?.() ?? this.initialConfig;
   }
 
   private resolveTarget(ref: string, expectedZone: PolicyZone): ResolvedModelTarget {
@@ -176,36 +214,65 @@ export class ModelRouter {
   ): Promise<AgentSession> {
     const resolved = this.resolveRole(role);
     const candidates = [resolved.primary, ...resolved.fallbackChain];
+    const available = candidates.filter((target) => (this.cooldowns.get(target.ref) ?? 0) <= Date.now());
+    const orderedCandidates = available.length > 0 ? available : candidates;
     const tried: string[] = [];
     let lastError: unknown;
 
-    for (const target of candidates) {
+    const spawnTarget = async (target: ResolvedModelTarget, credentialId?: number): Promise<AgentSession> => {
       const runtime = this.getRuntime(target.provider);
-      for (let attempt = 1; attempt <= this.config.retry.maxAttemptsPerModel; attempt++) {
+      let attempt = 1;
+      for (;;) {
         try {
-          if (attempt === 1) tried.push(target.ref);
-          const spec: SessionSpec & { providerId: string } = {
+          const spec: SessionSpec & { providerId: string; credentialId?: number } = {
             ...baseSpec,
             role,
             policyZone: resolved.policyZone,
             effort: resolved.effort,
             modelId: target.modelId,
             providerId: target.providerId,
+            ...(credentialId === undefined ? {} : { credentialId }),
           };
           return await runtime.spawnSession(spec);
-        } catch (err) {
-          lastError = err;
-          if (err instanceof QuotaExhaustedError && this.config.retry.pauseOnQuotaExhausted) {
-            throw err;
+        } catch (error) {
+          lastError = error;
+          const retry = this.config.retry;
+          const quotaPause = error instanceof QuotaExhaustedError && retry.pauseOnQuotaExhausted;
+          if (quotaPause || attempt >= retry.maxAttemptsPerModel) {
+            this.cooldowns.set(target.ref, Date.now() + Math.max(1000, retry.backoffMaxMs));
+            throw error;
           }
-          if (attempt < this.config.retry.maxAttemptsPerModel) {
-            const delay = Math.min(
-              this.config.retry.backoffMaxMs,
-              this.config.retry.backoffBaseMs * 2 ** (attempt - 1),
-            );
-            await Bun.sleep(delay);
+          const delayMs = calculateRetryBackoffDelayMs(retry.backoffBaseMs, attempt, retry.backoffMaxMs);
+          if (retry.maxWaitMs > 0 && delayMs > retry.maxWaitMs) {
+            throw new Error(`Retry requires ${delayMs}ms wait, exceeds retry.maxWaitMs (${retry.maxWaitMs}ms). Original error: ${error instanceof Error ? error.message : String(error)}`);
           }
+          await waitForRetry(delayMs, baseSpec.signal);
+          attempt += 1;
         }
+      }
+    };
+
+    for (const target of orderedCandidates) {
+      tried.push(target.ref);
+      try {
+        const session = await spawnTarget(target);
+        return new ManagedAgentSession({
+          session,
+          target,
+          targetIndex: candidates.indexOf(target),
+          candidates,
+          spawnTarget,
+          listCredentialIds: (providerId) =>
+            listProviderCredentialCandidates(providerId, this.authStore).map((cred) => cred.id),
+          getRequestLimit: (providerId) => this.config.requestLimits.maxInFlightRequests[providerId],
+          getCooldown: (ref) => this.cooldowns.get(ref),
+          noteCooldown: (ref, until) => this.cooldowns.set(ref, until),
+          limiter: this.requestLimiter,
+          slotBroker: this.slotBroker,
+          signal: baseSpec.signal,
+        });
+      } catch (error) {
+        lastError = error;
       }
     }
 

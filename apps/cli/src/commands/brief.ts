@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 import { renderBriefArchitectPrompt } from '@shrike/prompts';
-import { ModelRouter, loadConfig } from '@shrike/router';
+import { ModelRouter, TurnRecovery, loadConfig, resolveCoordinationRoot } from '@shrike/router';
 import { runStaticBaseline } from '@shrike/static-engine';
 import { atomicWriteText } from '@shrike/store';
 import type { AuditBrief, AuditUnit, StaticSignal } from '@shrike/schema';
@@ -134,8 +134,10 @@ export async function runBriefCommand(args: string[]): Promise<number> {
       return 0;
     }
 
-    const { config } = loadConfig(configPath);
-    const router = new ModelRouter(config);
+    const { config, path: resolvedConfigPath } = loadConfig(configPath);
+    const router = new ModelRouter(config, undefined, {
+      coordinationKey: resolveCoordinationRoot(resolvedConfigPath),
+    });
     const prompt = renderBriefArchitectPrompt(baseline.units, baseline.signals);
     const session = await router.spawnForRole('brief_architect', {
       runId: `brief-${Date.now()}`,
@@ -147,17 +149,21 @@ export async function runBriefCommand(args: string[]): Promise<number> {
     });
 
     let llmText = '';
-    for await (const ev of session.send({ role: 'user', content: prompt })) {
-      if (ev.type === 'text_delta') llmText += ev.payload.text;
-      if (ev.type === 'error') {
-        console.warn(`brief_architect call failed (${ev.payload.message}); writing deterministic offline draft instead.`);
+    try {
+      const recovered = await new TurnRecovery({
+        session,
+        retryConfig: () => router.config.retry,
+      }).run({ role: 'user', content: prompt });
+      if (recovered.error) {
+        console.warn(`brief_architect call failed (${recovered.error}); writing deterministic offline draft instead.`);
         atomicWriteText(outPath, markdown);
-        await session.close();
         console.log(`Fallback AuditBrief written to ${outPath}`);
         return 0;
       }
+      llmText = recovered.text;
+    } finally {
+      await session.close();
     }
-    await session.close();
     atomicWriteText(outPath, llmText.trim() || markdown);
     console.log(`Generated AuditBrief at ${outPath}`);
     return 0;

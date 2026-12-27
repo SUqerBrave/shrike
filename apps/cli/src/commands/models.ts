@@ -12,6 +12,7 @@ import {
   getProviderModelCandidates,
   hydrateCatalogFromCache,
   loadConfigFromYamlString,
+  resolveCoordinationRoot,
   saveConfig,
   type ConfigProfileName,
   type DiscoveredModel,
@@ -131,7 +132,9 @@ export async function runModelsInteractive(opts: ModelsInteractiveOptions): Prom
 
     if (choice === 't' || choice === 'test') {
       try {
-        const router = new ModelRouter(config);
+        const router = new ModelRouter(config, undefined, {
+          coordinationKey: resolveCoordinationRoot(opts.configPath),
+        });
         const reports = await router.testRoles({ live: true });
         for (const r of reports) {
           const health = r.primary.health

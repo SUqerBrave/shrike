@@ -163,6 +163,7 @@ retry:
   maxAttemptsPerModel: 3
   backoffBaseMs: 1000
   backoffMaxMs: 15000
+  maxWaitMs: 300000                # 请求恢复累计等待上限（毫秒）；0 表示不限
   pauseOnQuotaExhausted: true
   fallbackChains:
     brief_architect:
@@ -189,7 +190,17 @@ retry:
       - anthropic_utility/claude-haiku-4.5
 
 # ------------------------------------------------------------------------------
-# 5. 静态扫描与 Rust 切片器配置 (staticEngine)
+# 5. 每 Provider HTTP/LLM 在途请求上限 (requestLimits)
+#    maxInFlightRequests 按 Provider ID 限流；省略 Provider 或整个配置段表示不限
+#    同一 config root 下的所有 Shrike 进程通过本机 daemon 共享该上限；
+#    daemon 不可达时自动回退为本进程限流
+#    区别于 budget.maxConcurrentAgents：后者限制并行子 Agent 数量
+# ------------------------------------------------------------------------------
+requestLimits:
+  maxInFlightRequests: {}
+
+# ------------------------------------------------------------------------------
+# 6. 静态扫描与 Rust 切片器配置 (staticEngine)
 # ------------------------------------------------------------------------------
 staticEngine:
   useNativeIndexer: true            # 使用 @shrike/native (shrike-indexer / shrike-guard)
@@ -206,7 +217,7 @@ staticEngine:
     - "**/.git/**"
 
 # ------------------------------------------------------------------------------
-# 6. Docker 动态沙箱与 shrike-proxy 配置 (sandbox)
+# 7. Docker 动态沙箱与 shrike-proxy 配置 (sandbox)
 # ------------------------------------------------------------------------------
 sandbox:
   backend: docker
@@ -243,14 +254,15 @@ sandbox:
   timeoutSec: 300
 
 # ------------------------------------------------------------------------------
-# 7. 预算、轮次与报告输出 (budget / reporting)
+# 8. 预算、轮次与报告输出 (budget / reporting)
 # ------------------------------------------------------------------------------
 budget:
   maxUsd: null                      # 仅约束 metered_usd Provider；null 表示不限制
+  maxConcurrentAgents: 5            # 最大并行子 Agent 数量（防止打爆上游 API 导致 total_timeout）
   maxTurnsPerAgent: 40              # 兜底默认值（当 maxTurnsByRole 未覆盖时使用）
   maxTurnsByRole:                   # 按角色分档配额（借鉴 Strix/Shannon）
     brief_architect: 20
-    sast_triage: 20
+    sast_triage: 30
     auditor_deep: 60
     poc_verifier: 80
     patch_author: 25

@@ -1,5 +1,5 @@
 import { ShrikeEventBus, runAuditPipeline, type ShrikeEvent } from '@shrike/core';
-import { ModelRouter, loadConfig } from '@shrike/router';
+import { ModelRouter, loadConfig, resolveCoordinationRoot } from '@shrike/router';
 import type { FindingSeverity } from '@shrike/schema';
 import { launchTui } from '@shrike/tui';
 
@@ -93,8 +93,10 @@ export async function runAuditCommand(args: string[]): Promise<number> {
       });
     }
 
-    const { config } = loadConfig(configPath);
-    const router = new ModelRouter(config);
+    const { config, path: resolvedConfigPath } = loadConfig(configPath);
+    const router = new ModelRouter(config, undefined, {
+      coordinationKey: resolveCoordinationRoot(resolvedConfigPath),
+    });
     const eventBus = new ShrikeEventBus({ runId: runId ?? 'cli' });
     eventBus.subscribe((ev: ShrikeEvent) => {
       const ts = ev.timestamp.slice(11, 19);

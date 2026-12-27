@@ -333,10 +333,11 @@ export function serializeShrikeConfigYaml(config: ShrikeConfig): string {
     ['policyZones', validated.policyZones, '# 2. 安全策略隔离域'],
     ['modelRoles', validated.modelRoles, '# 3. 7 角色逻辑路由表'],
     ['retry', validated.retry, '# 4. 同域重试与降级链'],
-    ['staticEngine', validated.staticEngine, '# 5. 静态扫描与 Rust 切片器'],
-    ['sandbox', validated.sandbox, '# 6. Docker 动态沙箱与 shrike-proxy'],
-    ['budget', validated.budget, '# 7. 预算与轮次控制'],
-    ['reporting', validated.reporting, '# 8. 报告输出配置'],
+    ['requestLimits', validated.requestLimits, '# 5. 每 Provider HTTP/LLM 在途请求上限（省略为不限；区别于 budget.maxConcurrentAgents 的子 Agent 并发限制）'],
+    ['staticEngine', validated.staticEngine, '# 6. 静态扫描与 Rust 切片器'],
+    ['sandbox', validated.sandbox, '# 7. Docker 动态沙箱与 shrike-proxy'],
+    ['budget', validated.budget, '# 8. 预算与轮次控制'],
+    ['reporting', validated.reporting, '# 9. 报告输出配置'],
   ];
 
   const out: string[] = [];

@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
+import { basename, extname, join, relative, resolve } from 'node:path';
 import { ToolBus } from '@shrike/mcp-server';
 import { renderAuditUnitInput, renderAuditorSystemPrompt, type SkillName } from '@shrike/prompts';
 import type { ModelRouter } from '@shrike/router';
@@ -16,10 +16,12 @@ import {
   resolveMaxTurnsForRole,
   type AuditBrief,
   type AuditUnit,
+  type CodeLocation,
   type Finding,
   type FindingSeverity,
   type RunMetadata,
   type ShrikeConfig,
+  type StaticSignal,
 } from '@shrike/schema';
 import { runStaticBaseline } from '@shrike/static-engine';
 import { RunStore, atomicWriteJson, atomicWriteText } from '@shrike/store';
@@ -50,6 +52,7 @@ export interface AuditPipelineOptions {
   readonly toolBus?: ToolBus;
   readonly liveTargetUrl?: string;
   readonly sandboxFactory?: () => Promise<SandboxSession>;
+  readonly targetBootRunner?: (opts: { runId: string; bootRoot: string }) => Promise<TargetContainerSession>;
   readonly enablePatch?: boolean;
   readonly forceDeep?: boolean;
   readonly eventBus?: ShrikeEventBus;
@@ -70,8 +73,20 @@ export interface AuditPipelineResult {
   };
 }
 
-function collectRepoFileList(repoRoot: string, maxFiles = 200): string[] {
-  const skip = new Set(['.git', 'node_modules', 'dist', 'target', '.shrike', '__pycache__', '.venv']);
+function collectRepoFileList(repoRoot: string, maxFiles = 500): string[] {
+  const skip = new Set([
+    '.git',
+    'node_modules',
+    'dist',
+    'target',
+    'build',
+    '.next',
+    'vendor',
+    'coverage',
+    '.shrike',
+    '__pycache__',
+    '.venv',
+  ]);
   const out: string[] = [];
   const walk = (dir: string): void => {
     if (out.length >= maxFiles) return;
@@ -93,6 +108,178 @@ function collectRepoFileList(repoRoot: string, maxFiles = 200): string[] {
   };
   walk(repoRoot);
   return out.sort();
+}
+
+const SOURCE_EXT_TO_LANG: Readonly<Record<string, string>> = {
+  '.rs': 'rust',
+  '.ts': 'typescript',
+  '.tsx': 'typescript',
+  '.mts': 'typescript',
+  '.js': 'javascript',
+  '.jsx': 'javascript',
+  '.mjs': 'javascript',
+  '.cjs': 'javascript',
+  '.py': 'python',
+  '.go': 'go',
+  '.java': 'java',
+  '.kt': 'kotlin',
+  '.kts': 'kotlin',
+  '.php': 'php',
+  '.rb': 'ruby',
+  '.cs': 'csharp',
+  '.cpp': 'cpp',
+  '.cc': 'cpp',
+  '.cxx': 'cpp',
+  '.c': 'cpp',
+  '.h': 'cpp',
+  '.hpp': 'cpp',
+  '.swift': 'swift',
+  '.ex': 'elixir',
+  '.exs': 'elixir',
+};
+
+const EXCLUDED_SOURCE_PATH_RE =
+  /(^|\/)(tests?|__tests__|spec|fixtures?|mocks?|vendor|generated|migrations)\//i;
+const EXCLUDED_SOURCE_FILE_RE = /\.(test|spec)\.[^.]+$/i;
+const SERVER_MODULE_RE =
+  /(server|web|webui|api|http|auth|admin|backend|gateway|service|handler|router|rpc|proxy)/i;
+const ENTRY_FILE_RE =
+  /(^|\/)(main|server|app|index|routes|router|handler|lib|mod)\.[^.]+$/i;
+const HIGH_SIGNAL_FILE_RE =
+  /(auth|route|handler|api|server|http|db|store|session|token|admin|payment|order|rpc|ws|websocket|proxy|exec|cmd)/i;
+
+function readSnippetLines(
+  repoRoot: string,
+  relFile: string,
+  maxLines: number,
+): { snippet: string; endLine: number } {
+  try {
+    const raw = readFileSync(join(repoRoot, relFile), 'utf8');
+    const lines = raw.split(/\r?\n/);
+    const slice = lines.slice(0, maxLines);
+    return {
+      snippet: slice.join('\n'),
+      endLine: Math.max(1, slice.length),
+    };
+  } catch {
+    return { snippet: '', endLine: 1 };
+  }
+}
+
+export function synthesizeFallbackAuditUnits(
+  repoRoot: string,
+  repoFiles: readonly string[],
+  signals: readonly StaticSignal[],
+): AuditUnit[] {
+  const signalFiles = new Set(
+    signals.filter((s) => s.scanner !== 'shrike-indexer').map((s) => s.file),
+  );
+
+  const groups = new Map<string, string[]>();
+  for (const relFile of repoFiles) {
+    const ext = extname(relFile).toLowerCase();
+    if (!SOURCE_EXT_TO_LANG[ext]) continue;
+    if (EXCLUDED_SOURCE_PATH_RE.test(relFile) || EXCLUDED_SOURCE_FILE_RE.test(relFile)) continue;
+
+    const parts = relFile.split('/');
+    let key: string;
+    const workspaceMatch = relFile.match(/^(crates|packages|apps|services|cmd|modules)\/([^/]+)\//);
+    if (workspaceMatch) {
+      key = `${workspaceMatch[1]}/${workspaceMatch[2]}`;
+    } else if (parts.length >= 2) {
+      key = parts[0]!;
+    } else {
+      key = 'root';
+    }
+    const list = groups.get(key) ?? [];
+    list.push(relFile);
+    groups.set(key, list);
+  }
+
+  const sortedGroups = [...groups.entries()].sort(([ak, af], [bk, bf]) => {
+    const aSrv = SERVER_MODULE_RE.test(ak) ? 0 : 1;
+    const bSrv = SERVER_MODULE_RE.test(bk) ? 0 : 1;
+    if (aSrv !== bSrv) return aSrv - bSrv;
+    if (bf.length !== af.length) return bf.length - af.length;
+    return ak.localeCompare(bk);
+  });
+
+  const units: AuditUnit[] = [];
+  for (const [groupKey, groupFiles] of sortedGroups.slice(0, 8)) {
+    const sortedFiles = [...groupFiles].sort();
+    const entryFile = sortedFiles.find((f) => ENTRY_FILE_RE.test(f)) ?? sortedFiles[0]!;
+
+    const langCounts = new Map<string, number>();
+    for (const f of sortedFiles) {
+      const lang = SOURCE_EXT_TO_LANG[extname(f).toLowerCase()] ?? 'text';
+      langCounts.set(lang, (langCounts.get(lang) ?? 0) + 1);
+    }
+    const dominantLang =
+      [...langCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'text';
+
+    const entryRead = readSnippetLines(repoRoot, entryFile, 60);
+    const entry: CodeLocation = {
+      file: entryFile,
+      startLine: 1,
+      endLine: entryRead.endLine,
+      symbol: `${groupKey} (${basename(entryFile)})`,
+      role: 'entry',
+      snippet: entryRead.snippet,
+    };
+
+    const candidates = sortedFiles
+      .filter((f) => f !== entryFile)
+      .sort((a, b) => {
+        const aSig = signalFiles.has(a) ? 0 : 1;
+        const bSig = signalFiles.has(b) ? 0 : 1;
+        if (aSig !== bSig) return aSig - bSig;
+        const aHot = HIGH_SIGNAL_FILE_RE.test(a) ? 0 : 1;
+        const bHot = HIGH_SIGNAL_FILE_RE.test(b) ? 0 : 1;
+        if (aHot !== bHot) return aHot - bHot;
+        return a.localeCompare(b);
+      })
+      .slice(0, 4);
+
+    const callees: CodeLocation[] = candidates.map((file) => {
+      const r = readSnippetLines(repoRoot, file, 40);
+      return {
+        file,
+        startLine: 1,
+        endLine: r.endLine,
+        symbol: basename(file),
+        role: 'control',
+        snippet: r.snippet,
+      };
+    });
+
+    const groupFileSet = new Set(sortedFiles);
+    const relatedSignalHints = signals
+      .filter((s) => s.scanner !== 'shrike-indexer' && groupFileSet.has(s.file))
+      .slice(0, 8)
+      .map((s) => `${s.scanner}:${s.ruleId}`);
+
+    const isServerModule = SERVER_MODULE_RE.test(groupKey);
+    const riskHints = [
+      'fallback_module_exploration',
+      ...(isServerModule ? ['fallback_server_surface'] : []),
+      ...new Set(relatedSignalHints),
+    ];
+
+    const unitId = `module-${groupKey.replace(/[^a-zA-Z0-9]+/g, '-').toLowerCase()}`;
+    units.push({
+      unitId,
+      title: `Module audit: ${groupKey} (${sortedFiles.length} source files)`,
+      language: dominantLang,
+      entry,
+      middlewares: [],
+      callees,
+      sinks: [],
+      siblings: [],
+      riskHints,
+    });
+  }
+
+  return units;
 }
 
 function parseSimpleBriefFile(path: string, fallbackUnits: readonly AuditUnit[]): AuditBrief {
@@ -238,7 +425,9 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
         }),
     });
 
+    const repoFiles = collectRepoFileList(absTarget);
     let selectedUnits = baseline.units;
+    let changedFiles: Set<string> | null = null;
     if (opts.entryFilter) {
       const needle = opts.entryFilter.toLowerCase();
       selectedUnits = selectedUnits.filter(
@@ -249,14 +438,39 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
           u.sinks.some((s) => `${s.file}:${s.symbol}`.toLowerCase().includes(needle)),
       );
     } else if (scopeMode === 'diff') {
-      const changed = await getChangedFiles(absTarget, opts.diffBase);
-      if (changed) {
+      changedFiles = await getChangedFiles(absTarget, opts.diffBase);
+      if (changedFiles) {
         selectedUnits = selectedUnits.filter(
           (u) =>
-            changed.has(u.entry.file) ||
-            u.callees.some((c) => changed.has(c.file)) ||
-            u.sinks.some((s) => changed.has(s.file)),
+            changedFiles!.has(u.entry.file) ||
+            u.callees.some((c) => changedFiles!.has(c.file)) ||
+            u.sinks.some((s) => changedFiles!.has(s.file)),
         );
+      }
+    }
+
+    let effectiveUnits = baseline.units;
+    if (selectedUnits.length === 0 && !opts.entryFilter) {
+      const candidateFiles =
+        scopeMode === 'diff' && changedFiles
+          ? repoFiles.filter((f) => changedFiles!.has(f))
+          : repoFiles;
+      const fallbackUnits = synthesizeFallbackAuditUnits(
+        absTarget,
+        candidateFiles,
+        baseline.signals,
+      );
+      if (fallbackUnits.length > 0) {
+        selectedUnits = fallbackUnits;
+        if (effectiveUnits.length === 0) {
+          effectiveUnits = fallbackUnits;
+        }
+        eventBus.emit({
+          runId,
+          type: 'stage:changed',
+          stage: 'static',
+          detail: `No tree-sitter routes indexed; synthesized ${fallbackUnits.length} module exploration unit(s) (${fallbackUnits.map((u) => u.unitId).join(', ')})`,
+        });
       }
     }
 
@@ -324,6 +538,24 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
     let deepUnits = 0;
     let triageUnits = 0;
     let escalatedUnits = 0;
+    const createConcurrencyLimiter = (limit: number) => {
+      const cap = Math.max(1, Math.floor(limit));
+      let active = 0;
+      const queue: Array<() => void> = [];
+      return async <T>(fn: () => Promise<T>): Promise<T> => {
+        if (active >= cap) {
+          await new Promise<void>((resolveSlot) => queue.push(resolveSlot));
+        }
+        active += 1;
+        try {
+          return await fn();
+        } finally {
+          active -= 1;
+          queue.shift()?.();
+        }
+      };
+    };
+    const limitWorker = createConcurrencyLimiter(opts.config.budget.maxConcurrentAgents ?? 5);
 
     const runSpecialistWorker = async (params: {
       unit: (typeof selectedUnits)[number];
@@ -339,71 +571,78 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
         parentId: 'root',
         name: params.agentName,
         role: params.role,
-        status: 'running',
+        status: 'waiting',
       });
-      let escalated = false;
-      let escalationReason: string | undefined;
-      try {
-        const tools = toolBus.getToolDefinitions(params.role, false);
-        const session = await opts.router.spawnForRole(params.role, {
-          runId,
-          agentId: params.agentId,
-          systemPrompt: renderAuditorSystemPrompt({
-            skills: params.skills,
-            targetContext: [
-              `目标单元：${params.unit.unitId} (${params.unit.entry.symbol})`,
-              ...(params.extraContext ? [params.extraContext] : []),
-            ].join('\n'),
-          }),
-          allowedTools: tools.map((t) => t.name),
-          tools,
-          workspacePath: absTarget,
-          workspaceMode: 'readonly',
-        });
-
-        const loopRes = await runAgentLoop({
-          session,
-          initialInput: params.prompt,
-          toolBus,
-          toolContext: {
-            repoRoot: absTarget,
-            runStore,
-            units: baseline.units,
-            signals: baseline.signals,
-            dependencies: baseline.dependencies,
+      return await limitWorker(async () => {
+        coordinator.setStatus(params.agentId, 'running');
+        let escalated = false;
+        let escalationReason: string | undefined;
+        try {
+          const tools = toolBus.getToolDefinitions(params.role, false);
+          const session = await opts.router.spawnForRole(params.role, {
+            runId,
             agentId: params.agentId,
-            agentName: params.agentName,
-            role: params.role,
-            isRoot: false,
-            router: opts.router,
-            coordinator,
-            onEscalate: (req) => {
-              escalated = true;
-              escalationReason = req.reason;
+            systemPrompt: renderAuditorSystemPrompt({
+              skills: params.skills,
+              targetContext: [
+                `目标单元：${params.unit.unitId} (${params.unit.entry.symbol})`,
+                ...(params.extraContext ? [params.extraContext] : []),
+              ].join('\n'),
+            }),
+            allowedTools: tools.map((t) => t.name),
+            tools,
+            workspacePath: absTarget,
+            workspaceMode: 'readonly',
+          });
+
+          try {
+            const loopRes = await runAgentLoop({
+            session,
+            initialInput: params.prompt,
+            toolBus,
+            toolContext: {
+              repoRoot: absTarget,
+              runStore,
+              units: effectiveUnits,
+              signals: baseline.signals,
+              dependencies: baseline.dependencies,
+              agentId: params.agentId,
+              agentName: params.agentName,
+              role: params.role,
+              isRoot: false,
+              router: opts.router,
+              coordinator,
+              onEscalate: (req) => {
+                escalated = true;
+                escalationReason = req.reason;
+              },
             },
-          },
-          router: opts.router,
-          maxTurns: resolveMaxTurnsForRole(opts.config.budget, params.role, mode),
-          maxBudgetUsd: opts.maxBudgetUsd ?? opts.config.budget.maxUsd,
-          maxWallClockSec: opts.config.budget.maxWallClockSecPerAgent,
-          submitGraceTurns: opts.config.budget.submitGraceTurns,
-          eventBus,
-          runId,
-        });
-        await session.close();
-        coordinator.setStatus(
-          params.agentId,
-          loopRes.completed ? 'completed' : 'failed',
-          loopRes.error ?? loopRes.stopReason,
-        );
-      } catch (err) {
-        coordinator.setStatus(
-          params.agentId,
-          'failed',
-          err instanceof Error ? err.message : String(err),
-        );
-      }
-      return { escalated, reason: escalationReason };
+            router: opts.router,
+            maxTurns: resolveMaxTurnsForRole(opts.config.budget, params.role, mode),
+            maxBudgetUsd: opts.maxBudgetUsd ?? opts.config.budget.maxUsd,
+            maxWallClockSec: opts.config.budget.maxWallClockSecPerAgent,
+            submitGraceTurns: opts.config.budget.submitGraceTurns,
+            retryConfig: () => opts.router.config.retry,
+            eventBus,
+            runId,
+            });
+            coordinator.setStatus(
+              params.agentId,
+              loopRes.completed ? 'completed' : 'failed',
+              loopRes.error ?? loopRes.stopReason,
+            );
+          } finally {
+            await session.close();
+          }
+        } catch (err) {
+          coordinator.setStatus(
+            params.agentId,
+            'failed',
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+        return { escalated, reason: escalationReason };
+      });
     };
 
     const runDeepWorkersForUnit = async (
@@ -425,7 +664,6 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
       );
     };
 
-    const repoFiles = collectRepoFileList(absTarget);
     eventBus.emit({
       runId,
       type: 'stage:changed',
@@ -536,58 +774,104 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
         }
       }
     } else if (deferredSandbox) {
-      eventBus.emit({
-        runId,
-        type: 'stage:changed',
-        stage: 'verify',
-        detail: 'Running dynamic PoC verification in sandbox',
-      });
-      const selectedMode = selectVerificationMode({
-        targetUrl: opts.liveTargetUrl,
-        repoRoot: absTarget,
-        preferredStrategy: opts.config.sandbox.preferredDynamicStrategy,
-        dockerAvailable: Bun.which('docker') !== null,
-      });
-      let effectiveTargetUrl = opts.liveTargetUrl;
-      if (
-        !effectiveTargetUrl &&
-        selectedMode === 'container_boot' &&
-        !opts.sandboxFactory &&
-        detectTargetBootManifest(absTarget)
-      ) {
+      const verifyCandidates = runStore
+        .listFindings()
+        .filter(
+          (f) =>
+            f.state === 'StaticConfirmed' ||
+            f.state === 'QueuedForPoC' ||
+            f.state === 'NeedsConfirmation',
+        );
+      if (verifyCandidates.length === 0) {
         eventBus.emit({
           runId,
           type: 'stage:changed',
           stage: 'verify',
-          detail: `Booting target container from ${absTarget}`,
+          detail: 'No candidate findings require dynamic verification; skipping target container boot',
         });
-        bootedTarget = await TargetContainerRunner.start({
-          runId,
-          bootRoot: absTarget,
-        });
-        effectiveTargetUrl = bootedTarget.sandboxUrl;
+      } else {
         eventBus.emit({
           runId,
           type: 'stage:changed',
           stage: 'verify',
-          detail: `Target container ready at ${bootedTarget.hostUrl} (sandbox: ${bootedTarget.sandboxUrl})`,
+          detail: `Running dynamic PoC verification in sandbox (${verifyCandidates.length} candidate(s))`,
+        });
+        const selectedMode = selectVerificationMode({
+          targetUrl: opts.liveTargetUrl,
+          repoRoot: absTarget,
+          preferredStrategy: opts.config.sandbox.preferredDynamicStrategy,
+          dockerAvailable: Bun.which('docker') !== null,
+        });
+        let effectiveMode = selectedMode;
+        let effectiveTargetUrl = opts.liveTargetUrl;
+        const canBootTarget =
+          !effectiveTargetUrl &&
+          selectedMode === 'container_boot' &&
+          (Boolean(opts.targetBootRunner) ||
+            (!opts.sandboxFactory && Boolean(detectTargetBootManifest(absTarget))));
+        if (canBootTarget) {
+          eventBus.emit({
+            runId,
+            type: 'stage:changed',
+            stage: 'verify',
+            detail: `Booting target container from ${absTarget}`,
+          });
+          try {
+            const bootFn = opts.targetBootRunner ?? TargetContainerRunner.start;
+            bootedTarget = await bootFn({
+              runId,
+              bootRoot: absTarget,
+            });
+            effectiveTargetUrl = bootedTarget.sandboxUrl;
+            eventBus.emit({
+              runId,
+              type: 'stage:changed',
+              stage: 'verify',
+              detail: `Target container ready at ${bootedTarget.hostUrl} (sandbox: ${bootedTarget.sandboxUrl})`,
+            });
+          } catch (bootErr) {
+            const rawErr = bootErr instanceof Error ? bootErr.message : String(bootErr);
+            const shortErr =
+              rawErr
+                .split('\n')
+                .map((l) => l.trim())
+                .filter(Boolean)
+                .slice(-1)[0]
+                ?.slice(0, 200) ?? rawErr.slice(0, 200);
+            eventBus.emit({
+              runId,
+              type: 'stage:changed',
+              stage: 'verify',
+              detail: `Target container boot failed (${shortErr}); falling back to in-sandbox harness_test`,
+            });
+            runStore.recordCoverage({
+              surface: 'target_container:boot',
+              riskArea: 'other',
+              outcome: 'needs_follow_up',
+              evidence: `Target container boot failed; fell back to harness_test: ${shortErr}`,
+              agentName: 'runtime',
+              source: 'machine_observed',
+            });
+            effectiveMode = 'harness_test';
+            effectiveTargetUrl = undefined;
+          }
+        }
+
+        await runDynamicVerificationStage({
+          runId,
+          repoRoot: absTarget,
+          config: opts.config,
+          router: opts.router,
+          runStore,
+          coordinator,
+          toolBus,
+          units: effectiveUnits,
+          sandboxSession: deferredSandbox,
+          mode: effectiveMode,
+          targetBaseUrl: effectiveTargetUrl,
+          eventBus,
         });
       }
-
-      await runDynamicVerificationStage({
-        runId,
-        repoRoot: absTarget,
-        config: opts.config,
-        router: opts.router,
-        runStore,
-        coordinator,
-        toolBus,
-        units: baseline.units,
-        sandboxSession: deferredSandbox,
-        mode: selectedMode,
-        targetBaseUrl: effectiveTargetUrl,
-        eventBus,
-      });
     }
 
     // Stage 4: Isolated Git Worktree patch authoring + independent blind review
@@ -606,7 +890,7 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
         runStore,
         coordinator,
         toolBus,
-        units: baseline.units,
+        units: effectiveUnits,
         eventBus,
       });
     }
@@ -687,10 +971,12 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
       },
     };
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    coordinator.setStatus('root', 'failed', errMsg.slice(0, 140));
     eventBus.emit({
       runId,
       type: 'run:failed',
-      error: err instanceof Error ? err.message : String(err),
+      error: errMsg,
     });
     runStore.saveRunMetadata({
       ...meta,

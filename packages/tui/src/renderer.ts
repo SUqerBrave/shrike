@@ -4,7 +4,9 @@ import {
   ROLE_METADATA,
   evaluateModelRecommendation,
   getLoginProviderDef,
+  getProcessProviderSlotStatus,
   getProviderModelCandidates,
+  resolveCoordinationRoot,
   type ConfigProfileName,
   type DiscoveredModel,
   type ProviderDiscoveryResult,
@@ -397,6 +399,57 @@ function renderModelHubOverlay(state: TuiState, width: number, maxH: number): st
   const lines: string[] = [` ${tabHeader}`, style.border('─'.repeat(Math.max(10, width - 4)))];
 
   if (state.modelHubTab === 'requests') {
+    const settings = [
+      ['Agent 并发上限', String(state.config.budget.maxConcurrentAgents), 'budget.maxConcurrentAgents'],
+      ['每模型总尝试次数', String(state.config.retry.maxAttemptsPerModel), 'retry.maxAttemptsPerModel'],
+      ['Retry 基础退避', `${state.config.retry.backoffBaseMs}ms`, 'retry.backoffBaseMs'],
+      ['Retry 最大退避', `${state.config.retry.backoffMaxMs}ms`, 'retry.backoffMaxMs'],
+      ['配额耗尽时暂停', state.config.retry.pauseOnQuotaExhausted ? 'ON' : 'OFF', 'retry.pauseOnQuotaExhausted'],
+      ['Retry 最长等待', state.config.retry.maxWaitMs === 0 ? '不限' : `${state.config.retry.maxWaitMs}ms`, 'retry.maxWaitMs'],
+      ['PoC 并发发包上限', String(state.config.sandbox.raceBurst.maxConcurrency), 'sandbox.raceBurst.maxConcurrency'],
+      ...[...new Set([
+        ...Object.keys(state.config.providers),
+        ...Object.keys(state.config.requestLimits.maxInFlightRequests),
+      ])].sort().map((providerId) => [
+        `${providerId} 在途请求`,
+        String(state.config.requestLimits.maxInFlightRequests[providerId] ?? '∞'),
+        `requestLimits.maxInFlightRequests.${providerId}`,
+      ] as const),
+    ] as const;
+    const maxBody = Math.max(8, maxH - 2);
+    const settingPageSize = Math.max(4, maxBody - 14);
+    const settingStart = Math.max(
+      0,
+      Math.min(
+        state.selectedRequestSettingIdx - Math.floor(settingPageSize / 2),
+        settings.length - settingPageSize,
+      ),
+    );
+    const settingEnd = Math.min(settings.length, settingStart + settingPageSize);
+    lines.push(style.dim(`  请求与恢复配置 ${state.selectedRequestSettingIdx + 1}/${settings.length}`));
+    settings.slice(settingStart, settingEnd).forEach(([label, value, path], visibleIdx) => {
+      const idx = settingStart + visibleIdx;
+      const row = `  ${padRight(label, 22)} ${padRight(`‹ ${value} ›`, 12)} ${path}`;
+      lines.push(idx === state.selectedRequestSettingIdx ? style.selected(row) : row);
+    });
+    if (settings.length > settingPageSize) {
+      lines.push(style.dim(`  … 显示 ${settingStart + 1}-${settingEnd}/${settings.length}，↑/↓ 移动选项`));
+    }
+    lines.push(style.yellow('  Agent/PoC 上限下次审计生效；Provider 限流和 retry 由后续请求/恢复决策读取。'));
+    if (state.statusNotice) lines.push(`  ${style.yellow(state.statusNotice)}`);
+    const coordination = getProcessProviderSlotStatus(resolveCoordinationRoot(state.configPath));
+    const coordinationLabel =
+      coordination.state === 'disabled'
+        ? `仅本进程（${coordination.detail ?? '已禁用'}）`
+        : coordination.state === 'attached'
+          ? `daemon PID ${coordination.daemonPid} · 在途 ${coordination.active ?? 0} · 等待 ${coordination.waiting ?? 0}`
+          : coordination.state === 'attaching'
+            ? `正在连接 daemon · 等待 ${coordination.waiting ?? 0}`
+            : coordination.state === 'unavailable'
+              ? `daemon 不可用，回退本进程（${coordination.detail ?? '稍后重试'}）`
+              : 'daemon 按需连接 · 当前空闲';
+    lines.push(style.dim(`  跨进程协调  ${coordinationLabel}`));
+
     const workers = state.agents.filter((agent) => agent.parentId !== null);
     const running = state.auditRunning ? workers.filter((agent) => agent.status === 'running').length : 0;
     const waiting = state.auditRunning ? workers.filter((agent) => agent.status === 'waiting').length : 0;
@@ -417,8 +470,13 @@ function renderModelHubOverlay(state: TuiState, width: number, maxH: number): st
         .map((n, index) => String(n).padStart(index === 0 ? 5 : 4)).join(' ');
       lines.push(` ${counts}  ${quota.padEnd(11)} ${model}`);
     }
-    return roundedBox('Model Hub', lines.slice(0, maxH - 2), width, true,
-      'Tab 切换 · ↑/↓ 滚动 · Esc 关闭');
+    return roundedBox(
+      `Model Hub${state.configDirty ? ' *unsaved' : ''}`,
+      lines.slice(0, maxBody),
+      width,
+      true,
+      'Tab 视图 · ↑/↓ 选项 · ←/→ 调整 · PgUp/PgDn 统计 · s 保存 · Esc',
+    );
   }
   if (state.modelHubTab === 'roles') {
     lines.push(style.dim('  #  Role              Zone                Effort   Primary'));
