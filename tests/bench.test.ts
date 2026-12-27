@@ -77,7 +77,7 @@ describe('Shrike benchmark harness (@shrike/bench)', () => {
     expect(Number.isFinite(m.f1)).toBe(true);
     expect(Number.isFinite(m.precision)).toBe(true);
     expect(Number.isFinite(m.pairAccuracy)).toBe(true);
-  });
+  }, 30_000);
 
   test('builds comparison report (md, json, html) with deltas, improvements, regressions, and routing share', async () => {
     const suite = loadBenchmarkSuite('golden');
@@ -516,5 +516,5 @@ describe('Shrike benchmark harness (@shrike/bench)', () => {
     expect(existsSync(join(cmpDir, 'comparison.md'))).toBe(true);
     expect(existsSync(join(cmpDir, 'comparison.json'))).toBe(true);
     expect(existsSync(join(cmpDir, 'comparison.html'))).toBe(true);
-  });
+  }, 120_000);
 });

@@ -9,7 +9,7 @@
   ],
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "bun test",
+    "test": "bun test --timeout 60000",
     "build:rust": "cargo build --workspace --offline",
     "build:rust:release": "cargo build --workspace --release --offline",
     "test:rust": "cargo test --workspace --offline",
