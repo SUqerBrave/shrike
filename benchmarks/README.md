@@ -55,3 +55,13 @@ bun run shrike bench compare benchmarks/results/semgrep-result.json benchmarks/r
 ## 3. Git Pre-fix / Post-fix Pairs (Programmatic)
 
 Use `materializeGitPairSuite(specPath, workBaseDir)` from `@shrike/bench` to automatically check out detached `git worktree` snapshots for real CVE/security-fix commits and clean them up after scoring.
+
+## 本地状态存储与日志回放基准
+
+```bash
+bun run bench:store --workers 5000 --events 100000
+```
+
+脚本在临时目录生成合成记录，不调用模型或 Docker。每个任务会记录等待、运行、完成三次状态变化，额外事件数由 `--events` 指定。输出包含 SQLite 变更次数、日志大小、写入时间、回放时间和当前进程峰值 RSS。脚本检查变更次数、事件总数、完成数及序号连续性，异常时以非零退出码结束。
+
+CI 采用 1,000 个任务和 10,000 条额外事件。时间指标只用于同一环境下的趋势比较。此基准覆盖存储和日志回放，不包含真实仓库的分析、模型推理和网络开销。

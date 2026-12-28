@@ -1,4 +1,5 @@
 export * from './ansi';
+export * from './audit-events';
 export * from './commands';
 export * from './state';
 export * from './renderer';

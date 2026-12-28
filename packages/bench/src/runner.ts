@@ -265,6 +265,9 @@ export async function runBenchmarkSuite(
             nonInteractive: true,
           });
 
+          if (pipelineRes.meta.status !== 'completed') {
+            throw new Error(`Run ${pipelineRes.runId} ended with status ${pipelineRes.meta.status}`);
+          }
           let verifications: VerificationResult[] = [];
           let patchReviews: PatchReview[] = [];
           try {

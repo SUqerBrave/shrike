@@ -403,6 +403,7 @@ export async function runLoginCommand(args: string[]): Promise<number> {
       baseUrl,
       protocol,
       apiKey,
+      providerId: def.id,
     });
 
     if (!validation.ok) {

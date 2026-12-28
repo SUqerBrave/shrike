@@ -1,7 +1,6 @@
-import { join } from 'node:path';
 import type { Finding, Precondition } from '@shrike/schema';
-import { atomicWriteJson, atomicWriteText, type RunStore } from '@shrike/store';
-import { renderMarkdownReport, renderSarifReport } from './report';
+import { type RunStore } from '@shrike/store';
+import { checkPreviousReport, finalizeReports, writeReports } from './report-service';
 
 export interface PreconditionDecision {
   readonly id: string;
@@ -20,6 +19,7 @@ export function applyPreconditionDecisions(
   runId: string,
   decisions: readonly PreconditionDecision[],
 ): ConfirmReevalSummary {
+  checkPreviousReport(runStore, runId);
   const now = new Date().toISOString();
   const updatedPreconditions: Precondition[] = [];
   const affectedFindingIds = new Set<string>();
@@ -110,14 +110,8 @@ export function applyPreconditionDecisions(
   // Re-render report artifacts after re-evaluation
   const meta = runStore.getRunMetadata(runId);
   if (meta) {
-    const findings = runStore.listFindings();
-    const coverage = runStore.listCoverage();
-    const brief = runStore.loadAuditBrief();
-    const md = renderMarkdownReport({ meta, brief, findings, coverage, preconditions: allPreconditions });
-    const sarif = renderSarifReport({ meta, findings });
-    atomicWriteText(join(runStore.runDir, 'report.md'), md);
-    atomicWriteJson(join(runStore.runDir, 'report.sarif'), sarif);
-    atomicWriteJson(join(runStore.runDir, 'report.json'), { meta, findings, coverage, preconditions: allPreconditions });
+    const report = writeReports(runStore, meta);
+    finalizeReports(runStore, report.meta);
   }
 
   return {

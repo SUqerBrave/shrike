@@ -9,6 +9,7 @@ import type {
 } from '../types';
 
 export interface HarnessLaunchPlan {
+  readonly runtime: 'harness_acp' | 'harness_jsonrpc';
   readonly command: string;
   readonly args: string[];
   readonly readonlyEnforced: boolean;
@@ -36,7 +37,13 @@ export function buildHarnessLaunchPlan(
     }
   }
 
-  return { command, args, readonlyEnforced, disabledBuiltinTools };
+  return {
+    runtime: provider.runtime as 'harness_acp' | 'harness_jsonrpc',
+    command,
+    args,
+    readonlyEnforced,
+    disabledBuiltinTools,
+  };
 }
 
 export class HarnessRuntime implements AgentRuntime {
@@ -110,16 +117,24 @@ class HarnessSubprocessSession implements AgentSession {
               .map((r) => `[TOOL RESULT for ${r.name} (${r.toolCallId})]:\n${r.content}`)
               .join('\n\n');
 
-    const args = this.launchPlan.args.includes('-p')
-      ? [...this.launchPlan.args, promptText]
-      : [...this.launchPlan.args, '-p', promptText];
+    const isCodex = this.launchPlan.runtime === 'harness_jsonrpc';
+    const args = isCodex
+      ? [...this.launchPlan.args, '-']
+      : this.launchPlan.args.includes('-p')
+        ? [...this.launchPlan.args, promptText]
+        : [...this.launchPlan.args, '-p', promptText];
 
     try {
       const proc = Bun.spawn([this.launchPlan.command, ...args], {
         cwd: this.spec.workspacePath,
+        stdin: isCodex ? 'pipe' : 'ignore',
         stdout: 'pipe',
         stderr: 'pipe',
       });
+      if (isCodex && proc.stdin) {
+        proc.stdin.write(promptText);
+        proc.stdin.end();
+      }
       this.activeProc = proc;
 
       const [stdout, stderr, code] = await Promise.all([

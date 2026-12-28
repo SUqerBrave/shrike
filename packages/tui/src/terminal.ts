@@ -63,7 +63,7 @@ export async function launchTui(opts: LaunchTuiOptions = {}): Promise<number> {
       process.stdin.off('data', onData);
       process.stdout.off('resize', onResize);
       process.off('SIGINT', onSigint);
-      process.off('SIGTERM', onSigint);
+      process.off('SIGTERM', onTerminate);
       const exitCode =
         code === 0 && opts.autoAudit && controller?.state.lastAuditExitCode !== undefined
           ? controller.state.lastAuditExitCode
@@ -78,7 +78,18 @@ export async function launchTui(opts: LaunchTuiOptions = {}): Promise<number> {
       }
       draw();
     };
-    const onSigint = () => finish(0);
+    const onSigint = () => {
+      if (!controller?.cancelAudit()) finish(0);
+    };
+
+    const onTerminate = () => {
+      if (!controller?.cancelAudit()) return finish(143);
+      const wait = setInterval(() => {
+        if (controller?.state.auditRunning && !closed) return;
+        clearInterval(wait);
+        if (!closed) finish(143);
+      }, 50);
+    };
 
     const onData = (chunk: Buffer) => {
       void (async () => {
@@ -98,7 +109,7 @@ export async function launchTui(opts: LaunchTuiOptions = {}): Promise<number> {
     process.stdin.on('data', onData);
     process.stdout.on('resize', onResize);
     process.on('SIGINT', onSigint);
-    process.on('SIGTERM', onSigint);
+    process.on('SIGTERM', onTerminate);
 
     timer = setInterval(() => {
       if (controller && (controller.state.auditRunning || controller.state.benchRunning ||

@@ -226,6 +226,15 @@ export const ReportingConfigSchema = z.object({
 });
 export type ReportingConfig = z.infer<typeof ReportingConfigSchema>;
 
+export const DispatchConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  maxDelegationDepth: z.number().int().min(0).max(6).default(2),
+  maxDynamicTasksPerRun: z.number().int().min(0).max(200).default(24),
+  maxConcurrentVerifiers: z.number().int().min(1).max(16).default(2),
+  autoVerifyStaticConfirmed: z.boolean().default(true),
+});
+export type DispatchConfig = z.infer<typeof DispatchConfigSchema>;
+
 export const ShrikeConfigSchema = z.object({
   version: z.literal(1),
   providers: z.record(z.string().min(1), ProviderConfigSchema),
@@ -236,6 +245,7 @@ export const ShrikeConfigSchema = z.object({
   staticEngine: StaticEngineConfigSchema.default({}),
   sandbox: SandboxConfigSchema,
   budget: BudgetConfigSchema.default({}),
+  dispatch: DispatchConfigSchema.default({}),
   reporting: ReportingConfigSchema.default({}),
 });
 export type ShrikeConfig = z.infer<typeof ShrikeConfigSchema>;

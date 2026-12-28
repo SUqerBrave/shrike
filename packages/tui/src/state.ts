@@ -1,4 +1,5 @@
 import type { AgentStatus } from '@shrike/core';
+import type { StoredDispatchMeta } from '@shrike/store';
 import type { ProviderDiscoveryResult } from '@shrike/router';
 import type {
   Finding,
@@ -74,10 +75,12 @@ export interface AuthStatusSummary {
 export interface TuiAgentItem {
   agentId: string;
   parentId: string | null;
+  depth?: number;
   name: string;
   role: ModelRole;
   status: AgentStatus;
   summary?: string;
+  dispatchMeta?: StoredDispatchMeta;
   modelRef?: string;
   turn: number;
   maxTurns?: number;

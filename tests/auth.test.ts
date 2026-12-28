@@ -260,6 +260,80 @@ describe('Auth provider helpers', () => {
     expect(bad.status).toBe(401);
   });
 
+  test('AIML API validation and discovery keep only chat-completions models', async () => {
+    setTempEnv('AIMLAPI_API_KEY', undefined);
+    const def = getLoginProviderDef('aimlapi')!;
+    expect(def.name).toBe('AIML API');
+    expect(def.authUrl).toBe('https://aimlapi.com/app/keys/');
+    expect(def.defaultBaseUrl).toBe('https://api.aimlapi.com/v1');
+    expect(def.defaultApiKeyEnv).toBe('AIMLAPI_API_KEY');
+
+    const payload = {
+      data: [
+        {
+          id: 'deepseek/deepseek-chat',
+          type: 'openai/chat-completions',
+          info: { name: 'DeepSeek Chat', contextLength: 64000, outputMax: 8192 },
+        },
+        { id: 'gpt-5-mini', type: 'openai/chat-completions', name: 'GPT-5 Mini' },
+        { id: 'flux/schnell', type: 'image/generations' },
+        { id: 'meta/llama-embed', type: 'openai/embeddings' },
+      ],
+    };
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      expect(String(input)).toBe('https://api.aimlapi.com/v1/models');
+      expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer test-aiml-key');
+      return Response.json(payload);
+    }) as unknown as typeof fetch;
+
+    const validation = await validateApiKeyEndpoint({
+      baseUrl: 'https://api.aimlapi.com/v1',
+      protocol: 'openai',
+      apiKey: 'test-aiml-key',
+      providerId: def.id,
+      fetchImpl,
+    });
+    expect(validation.ok).toBe(true);
+    expect(validation.modelIds).toEqual(['deepseek/deepseek-chat', 'gpt-5-mini']);
+
+    const dir = makeTempDir();
+    const store = new AuthStore(join(dir, 'auth.db'));
+    try {
+      store.saveCredential({
+        providerId: 'aimlapi',
+        type: 'api_key',
+        accessToken: 'test-aiml-key',
+        baseUrl: def.defaultBaseUrl,
+      });
+      const cfg = registerLoggedInProviderInConfig(loadTemplateConfig(), def);
+      expect(cfg.providers.aimlapi?.runtime).toBe('direct_api');
+      expect(cfg.providers.aimlapi?.adapter).toBe('openai');
+      expect(cfg.providers.aimlapi?.baseUrl).toBe('https://api.aimlapi.com/v1');
+      expect(cfg.providers.aimlapi?.billing).toBe('metered_usd');
+      expect(serializeShrikeConfigYaml(cfg)).not.toContain('test-aiml-key');
+
+      const discovered = await discoverAllProviderModels(cfg, {
+        providerId: 'aimlapi',
+        authStore: store,
+        fetchImpl,
+        cachePath: join(dir, 'model-cache.json'),
+      });
+      expect(discovered.aimlapi?.status).toBe('ok');
+      expect(discovered.aimlapi?.models.map((m) => m.id)).toEqual([
+        'deepseek/deepseek-chat',
+        'gpt-5-mini',
+      ]);
+      expect(
+        discovered.aimlapi?.models.find((m) => m.id === 'deepseek/deepseek-chat')?.displayName,
+      ).toBe('DeepSeek Chat');
+      expect(
+        discovered.aimlapi?.models.find((m) => m.id === 'gpt-5-mini')?.displayName,
+      ).toBe('GPT-5 Mini');
+    } finally {
+      store.close();
+    }
+  });
+
   test('pollDeviceCodeFlow handles pending -> success and access_denied', async () => {
     let step = 0;
     const fastFetch = (async () => {

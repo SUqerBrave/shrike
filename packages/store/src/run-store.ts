@@ -1,3 +1,4 @@
+import { replayEvents } from './event-log';
 import { Database } from 'bun:sqlite';
 import {
   appendFileSync,
@@ -6,28 +7,46 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type {
   AuditBrief,
   AuditBriefAmendment,
+  AuditUnit,
   CoverageEntry,
   CoverageOutcome,
   CoverageRiskArea,
+  DependencyVulnerability,
   Finding,
   PatchReview,
   Precondition,
   RunMetadata,
+  StaticSignal,
   VerificationResult,
   VerificationTicket,
 } from '@shrike/schema';
 
 export function atomicWriteText(targetPath: string, content: string): void {
   mkdirSync(dirname(targetPath), { recursive: true });
-  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmpPath, content, 'utf8');
-  renameSync(tmpPath, targetPath);
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+  try {
+    writeFileSync(tmpPath, content, 'utf8');
+    renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try { rmSync(tmpPath, { force: true }); } catch {}
+    throw err;
+  }
+}
+
+export interface AgentCheckpoint {
+  readonly agentId: string;
+  readonly turn: number;
+  readonly stopReason?: string;
+  readonly history: unknown[];
+  readonly pendingInput?: unknown;
+  readonly updatedAt: string;
 }
 
 export function atomicWriteJson(targetPath: string, data: unknown): void {
@@ -41,7 +60,122 @@ export interface RecordCoverageResult {
   error?: string;
 }
 
+export type StoredTaskPriority = 'high' | 'medium' | 'low';
+export type StoredTaskKind = 'initial' | 'investigation' | 'verification';
+
+export interface StoredTaskSource {
+  readonly callerAgentId: string;
+  readonly evidenceRefs: readonly string[];
+  readonly hypothesis?: string;
+  readonly recordedAt: string;
+}
+
+export interface StoredDispatchMeta {
+  readonly dispatchedBy: string;
+  readonly taskKind: StoredTaskKind;
+  readonly hypothesis?: string;
+  readonly targetRef?: string;
+  readonly riskArea?: string;
+  readonly findingId?: string;
+  readonly strategy?: 'live_target' | 'container_boot' | 'harness_test';
+  readonly expectedOutcome?: string;
+  readonly priority?: StoredTaskPriority;
+  readonly dedupeKey?: string;
+  readonly sources?: readonly StoredTaskSource[];
+}
+
+export interface StoredNeedsFollowUp {
+  readonly followUpId: string;
+  readonly kind: 'investigation' | 'verification';
+  readonly callerAgentId: string;
+  readonly targetRef: string;
+  readonly riskArea?: string;
+  readonly findingId?: string;
+  readonly strategy?: 'live_target' | 'container_boot' | 'harness_test';
+  readonly expectedOutcome?: string;
+  readonly hypothesis: string;
+  readonly evidenceRefs: readonly string[];
+  readonly priority: StoredTaskPriority;
+  readonly reason: 'depth_limit' | 'budget_limit' | 'run_stopped' | 'dispatch_disabled';
+  readonly dedupeKey: string;
+  readonly createdAt: string;
+}
+
+export interface StoredAgent {
+  agentId: string;
+  parentId?: string | null;
+  depth?: number;
+  name: string;
+  role: string;
+  status: string;
+  summary?: string;
+  dispatchMeta?: StoredDispatchMeta;
+  updatedAt: string;
+}
+
+export type StoredTaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'stopped';
+
+export interface StoredTaskPayload {
+  skills: string[];
+  prompt: string;
+  extraContext?: string;
+  escalationKind?: 'triage_to_deep' | 'sast_to_deep';
+  investigation?: {
+    targetRef: string;
+    riskArea: string;
+    hypothesis: string;
+    evidenceRefs: string[];
+  };
+  verification?: {
+    findingId?: string;
+    targetRef: string;
+    hypothesis: string;
+    strategy: 'live_target' | 'container_boot' | 'harness_test';
+    expectedOutcome?: string;
+  };
+}
+
+export interface StoredTaskSpec {
+  taskId: string;
+  unitId: string;
+  agentId: string;
+  agentName: string;
+  role: 'auditor_deep' | 'sast_triage' | 'poc_verifier';
+  parentId?: string | null;
+  depth?: number;
+  priority?: StoredTaskPriority;
+  taskKind?: StoredTaskKind;
+  dedupeKey?: string;
+  sources?: StoredTaskSource[];
+  dispatchMeta?: StoredDispatchMeta;
+  payload: StoredTaskPayload;
+}
+
+export interface StoredTaskRecord extends StoredTaskSpec {
+  parentId: string | null;
+  depth: number;
+  priority: StoredTaskPriority;
+  taskKind: StoredTaskKind;
+  sources: StoredTaskSource[];
+  status: StoredTaskStatus;
+  attempts: number;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StoredAuditPlan {
+  selectedUnits: AuditUnit[];
+  effectiveUnits: AuditUnit[];
+  repoFiles: string[];
+  signals: StaticSignal[];
+  dependencies: DependencyVulnerability[];
+  forceDeep?: boolean;
+}
+
 export class RunStore {
+  private agentsDirty = false;
+  private eventLogStarted = false;
   readonly runDir: string;
   readonly stateDir: string;
   readonly dbPath: string;
@@ -75,9 +209,12 @@ export class RunStore {
       CREATE TABLE IF NOT EXISTS agents (
         agent_id TEXT PRIMARY KEY,
         parent_id TEXT,
+        depth INTEGER,
         name TEXT NOT NULL,
         role TEXT NOT NULL,
         status TEXT NOT NULL,
+        summary TEXT,
+        dispatch_meta_json TEXT,
         updated_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS messages (
@@ -114,7 +251,79 @@ export class RunStore {
         payload_json TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS task_queue (
+        task_id TEXT PRIMARY KEY,
+        unit_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        agent_name TEXT NOT NULL,
+        role TEXT NOT NULL,
+        parent_id TEXT,
+        depth INTEGER NOT NULL DEFAULT 1,
+        priority TEXT NOT NULL DEFAULT 'medium',
+        task_kind TEXT NOT NULL DEFAULT 'initial',
+        dedupe_key TEXT,
+        sources_json TEXT,
+        dispatch_meta_json TEXT,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        payload_json TEXT NOT NULL,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS needs_follow_up (
+        follow_up_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        caller_agent_id TEXT NOT NULL,
+        target_ref TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        dedupe_key TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS agent_checkpoints (
+        agent_id TEXT PRIMARY KEY,
+        turn INTEGER NOT NULL,
+        stop_reason TEXT,
+        history_json TEXT NOT NULL,
+        pending_input_json TEXT,
+        updated_at TEXT NOT NULL
+      );
     `);
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('agents') WHERE name='summary'").get()) {
+      const legacy = this.loadAgentGraphSnapshot();
+      this.db.transaction(() => {
+        this.db.run('ALTER TABLE agents ADD COLUMN summary TEXT');
+        for (const a of legacy?.agents ?? []) {
+          this.db.query('UPDATE agents SET summary = ? WHERE agent_id = ?').run(a.summary ?? null, a.agentId);
+        }
+      })();
+    }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('agents') WHERE name='depth'").get()) {
+      this.db.run('ALTER TABLE agents ADD COLUMN depth INTEGER');
+    }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('agents') WHERE name='dispatch_meta_json'").get()) {
+      this.db.run('ALTER TABLE agents ADD COLUMN dispatch_meta_json TEXT');
+    }
+    const taskCols = new Set(
+      (this.db.query("SELECT name FROM pragma_table_info('task_queue')").all() as Array<{ name: string }>).map(
+        (r) => r.name,
+      ),
+    );
+    const taskMigrations: Array<[string, string]> = [
+      ['parent_id', 'ALTER TABLE task_queue ADD COLUMN parent_id TEXT'],
+      ['depth', 'ALTER TABLE task_queue ADD COLUMN depth INTEGER NOT NULL DEFAULT 1'],
+      ['priority', "ALTER TABLE task_queue ADD COLUMN priority TEXT NOT NULL DEFAULT 'medium'"],
+      ['task_kind', "ALTER TABLE task_queue ADD COLUMN task_kind TEXT NOT NULL DEFAULT 'initial'"],
+      ['dedupe_key', 'ALTER TABLE task_queue ADD COLUMN dedupe_key TEXT'],
+      ['sources_json', 'ALTER TABLE task_queue ADD COLUMN sources_json TEXT'],
+      ['dispatch_meta_json', 'ALTER TABLE task_queue ADD COLUMN dispatch_meta_json TEXT'],
+    ];
+    for (const [col, ddl] of taskMigrations) {
+      if (!taskCols.has(col)) {
+        this.db.run(ddl);
+      }
+    }
   }
 
   static openExisting(runsRoot: string, runId: string): RunStore {
@@ -154,44 +363,261 @@ export class RunStore {
     return JSON.parse(readFileSync(path, 'utf8')) as AuditBrief;
   }
 
-  saveAgentGraphSnapshot(snapshot: {
-    agents?: Array<{
-      agentId: string;
-      parentId?: string | null;
-      name: string;
-      role: string;
-      status: string;
-      updatedAt: string;
-    }>;
-    [key: string]: unknown;
-  }): void {
-    if (Array.isArray(snapshot.agents)) {
-      const stmt = this.db.prepare(
-        `INSERT INTO agents (agent_id, parent_id, name, role, status, updated_at) VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(agent_id) DO UPDATE SET parent_id = excluded.parent_id, name = excluded.name, role = excluded.role, status = excluded.status, updated_at = excluded.updated_at`,
-      );
-      for (const a of snapshot.agents) {
-        stmt.run(a.agentId, a.parentId ?? null, a.name, a.role, a.status, a.updatedAt);
-      }
-    }
-    atomicWriteJson(join(this.stateDir, 'agents.json'), snapshot);
+  saveAuditPlan(plan: StoredAuditPlan): void {
+    atomicWriteJson(join(this.stateDir, 'audit_plan.json'), plan);
   }
 
-  loadAgentGraphSnapshot(): {
-    agents?: Array<{
-      agentId: string;
-      parentId?: string | null;
-      name: string;
-      role: string;
-      status: string;
-      summary?: string;
-      updatedAt: string;
-    }>;
-    [key: string]: unknown;
-  } | null {
-    const path = join(this.stateDir, 'agents.json');
+  loadAuditPlan(): StoredAuditPlan | null {
+    const path = join(this.stateDir, 'audit_plan.json');
     if (!existsSync(path)) return null;
-    return JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
+    return JSON.parse(readFileSync(path, 'utf8')) as StoredAuditPlan;
+  }
+
+  private mapTaskRow(r: {
+    task_id: string;
+    unit_id: string;
+    agent_id: string;
+    agent_name: string;
+    role: 'auditor_deep' | 'sast_triage' | 'poc_verifier';
+    parent_id: string | null;
+    depth: number | null;
+    priority: string | null;
+    task_kind: string | null;
+    dedupe_key: string | null;
+    sources_json: string | null;
+    dispatch_meta_json: string | null;
+    status: StoredTaskStatus;
+    attempts: number;
+    payload_json: string;
+    error: string | null;
+    created_at: string;
+    updated_at: string;
+  }): StoredTaskRecord {
+    const sources = r.sources_json ? (JSON.parse(r.sources_json) as StoredTaskSource[]) : [];
+    const dispatchMeta = r.dispatch_meta_json
+      ? (JSON.parse(r.dispatch_meta_json) as StoredDispatchMeta)
+      : undefined;
+    return {
+      taskId: r.task_id,
+      unitId: r.unit_id,
+      agentId: r.agent_id,
+      agentName: r.agent_name,
+      role: r.role,
+      parentId: r.parent_id ?? 'root',
+      depth: typeof r.depth === 'number' ? r.depth : 1,
+      priority: (r.priority === 'high' || r.priority === 'low' ? r.priority : 'medium'),
+      taskKind: (r.task_kind === 'investigation' || r.task_kind === 'verification' ? r.task_kind : 'initial'),
+      dedupeKey: r.dedupe_key ?? undefined,
+      sources,
+      dispatchMeta,
+      status: r.status,
+      attempts: r.attempts,
+      payload: JSON.parse(r.payload_json) as StoredTaskPayload,
+      error: r.error ?? undefined,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    };
+  }
+
+  enqueueTasks(tasks: readonly StoredTaskSpec[]): void {
+    if (tasks.length === 0) return;
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `INSERT OR IGNORE INTO task_queue
+        (task_id, unit_id, agent_id, agent_name, role, parent_id, depth, priority, task_kind, dedupe_key, sources_json, dispatch_meta_json, status, attempts, payload_json, error, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, ?, ?)`,
+    );
+    this.db.transaction(() => {
+      for (const t of tasks) {
+        const sources = t.sources ?? (t.dispatchMeta?.sources ? [...t.dispatchMeta.sources] : []);
+        stmt.run(
+          t.taskId,
+          t.unitId,
+          t.agentId,
+          t.agentName,
+          t.role,
+          t.parentId ?? 'root',
+          t.depth ?? 1,
+          t.priority ?? 'medium',
+          t.taskKind ?? 'initial',
+          t.dedupeKey ?? null,
+          sources.length > 0 ? JSON.stringify(sources) : null,
+          t.dispatchMeta ? JSON.stringify(t.dispatchMeta) : null,
+          JSON.stringify(t.payload),
+          now,
+          now,
+        );
+      }
+    })();
+  }
+
+  hasTaskQueue(): boolean {
+    const table = this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_queue'").get();
+    if (!table) return false;
+    const row = this.db.query('SELECT COUNT(*) AS n FROM task_queue').get() as { n: number } | null;
+    return Boolean(row && row.n > 0);
+  }
+
+  listTasks(): StoredTaskRecord[] {
+    const table = this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_queue'").get();
+    if (!table) return [];
+    const rows = this.db.query(
+      `SELECT task_id, unit_id, agent_id, agent_name, role, parent_id, depth, priority, task_kind, dedupe_key, sources_json, dispatch_meta_json, status, attempts, payload_json, error, created_at, updated_at
+       FROM task_queue ORDER BY rowid ASC`,
+    ).all() as Array<Parameters<RunStore['mapTaskRow']>[0]>;
+    return rows.map((r) => this.mapTaskRow(r));
+  }
+
+  findTaskByDedupeKey(dedupeKey: string): StoredTaskRecord | null {
+    const table = this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_queue'").get();
+    if (!table) return null;
+    const row = this.db.query(
+      `SELECT task_id, unit_id, agent_id, agent_name, role, parent_id, depth, priority, task_kind, dedupe_key, sources_json, dispatch_meta_json, status, attempts, payload_json, error, created_at, updated_at
+       FROM task_queue WHERE dedupe_key = ? ORDER BY rowid DESC LIMIT 1`,
+    ).get(dedupeKey) as Parameters<RunStore['mapTaskRow']>[0] | null;
+    return row ? this.mapTaskRow(row) : null;
+  }
+
+  appendTaskSource(taskId: string, source: StoredTaskSource): StoredTaskRecord | null {
+    const row = this.db.query(
+      `SELECT task_id, unit_id, agent_id, agent_name, role, parent_id, depth, priority, task_kind, dedupe_key, sources_json, dispatch_meta_json, status, attempts, payload_json, error, created_at, updated_at
+       FROM task_queue WHERE task_id = ?`,
+    ).get(taskId) as Parameters<RunStore['mapTaskRow']>[0] | null;
+    if (!row) return null;
+    const current = this.mapTaskRow(row);
+    const nextSources: StoredTaskSource[] = [...current.sources, source];
+    const nextMeta: StoredDispatchMeta | undefined = current.dispatchMeta
+      ? { ...current.dispatchMeta, sources: nextSources }
+      : undefined;
+    const now = new Date().toISOString();
+    this.db.query(
+      `UPDATE task_queue SET sources_json = ?, dispatch_meta_json = ?, updated_at = ? WHERE task_id = ?`,
+    ).run(JSON.stringify(nextSources), nextMeta ? JSON.stringify(nextMeta) : null, now, taskId);
+    return {
+      ...current,
+      sources: nextSources,
+      dispatchMeta: nextMeta,
+      updatedAt: now,
+    };
+  }
+
+  saveNeedsFollowUp(item: StoredNeedsFollowUp): void {
+    this.db.query(
+      `INSERT INTO needs_follow_up (follow_up_id, kind, caller_agent_id, target_ref, reason, dedupe_key, payload_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(follow_up_id) DO UPDATE SET payload_json = excluded.payload_json, reason = excluded.reason`,
+    ).run(
+      item.followUpId,
+      item.kind,
+      item.callerAgentId,
+      item.targetRef,
+      item.reason,
+      item.dedupeKey,
+      JSON.stringify(item),
+      item.createdAt,
+    );
+    atomicWriteJson(join(this.stateDir, 'needs_follow_up.json'), this.listNeedsFollowUp());
+  }
+
+  listNeedsFollowUp(): StoredNeedsFollowUp[] {
+    const table = this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='needs_follow_up'").get();
+    if (!table) return [];
+    const rows = this.db.query(
+      'SELECT payload_json FROM needs_follow_up ORDER BY rowid ASC',
+    ).all() as Array<{ payload_json: string }>;
+    return rows.map((r) => JSON.parse(r.payload_json) as StoredNeedsFollowUp);
+  }
+
+  updateTaskStatus(
+    taskId: string,
+    status: StoredTaskStatus,
+    opts?: { error?: string; incrementAttempt?: boolean },
+  ): void {
+    const now = new Date().toISOString();
+    if (opts?.incrementAttempt) {
+      this.db.query(
+        `UPDATE task_queue SET status = ?, attempts = attempts + 1, error = ?, updated_at = ? WHERE task_id = ?`,
+      ).run(status, opts.error ?? null, now, taskId);
+    } else {
+      this.db.query(
+        `UPDATE task_queue SET status = ?, error = ?, updated_at = ? WHERE task_id = ?`,
+      ).run(status, opts?.error ?? null, now, taskId);
+    }
+  }
+
+  saveAgent(a: StoredAgent): void {
+    this.db.query(
+      `INSERT INTO agents (agent_id, parent_id, depth, name, role, status, updated_at, summary, dispatch_meta_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(agent_id) DO UPDATE SET parent_id = excluded.parent_id, depth = excluded.depth, name = excluded.name,
+         role = excluded.role, status = excluded.status, updated_at = excluded.updated_at,
+         summary = excluded.summary, dispatch_meta_json = COALESCE(excluded.dispatch_meta_json, agents.dispatch_meta_json)`,
+    ).run(
+      a.agentId,
+      a.parentId ?? null,
+      a.depth ?? null,
+      a.name,
+      a.role,
+      a.status,
+      a.updatedAt,
+      a.summary ?? null,
+      a.dispatchMeta ? JSON.stringify(a.dispatchMeta) : null,
+    );
+    this.agentsDirty = true;
+  }
+
+  saveAgentGraphSnapshot(snapshot: { agents?: StoredAgent[]; [key: string]: unknown }): void {
+    const agents = snapshot.agents;
+    if (agents) {
+      this.db.transaction(() => {
+        this.db.run('DELETE FROM agents');
+        for (const agent of agents) this.saveAgent(agent);
+      })();
+    }
+    atomicWriteJson(join(this.stateDir, 'agents.json'), snapshot);
+    this.agentsDirty = false;
+  }
+
+  loadAgentGraphSnapshot(): { agents?: StoredAgent[]; updatedAt?: string } | null {
+    if (this.db.query("SELECT 1 FROM pragma_table_info('agents') WHERE name='summary'").get()) {
+      const hasDepth = Boolean(this.db.query("SELECT 1 FROM pragma_table_info('agents') WHERE name='depth'").get());
+      const hasDispatchMeta = Boolean(this.db.query("SELECT 1 FROM pragma_table_info('agents') WHERE name='dispatch_meta_json'").get());
+      const sql = `SELECT agent_id AS agentId, parent_id AS parentId, ${hasDepth ? 'depth' : 'NULL AS depth'}, name, role, status,
+          updated_at AS updatedAt, summary, ${hasDispatchMeta ? 'dispatch_meta_json AS dispatchMetaJson' : 'NULL AS dispatchMetaJson'} FROM agents ORDER BY rowid`;
+      const agents = this.db.query(sql).all() as Array<{
+        agentId: string;
+        parentId: string | null;
+        depth: number | null;
+        name: string;
+        role: string;
+        status: string;
+        updatedAt: string;
+        summary: string | null;
+        dispatchMetaJson: string | null;
+      }>;
+      if (agents.length) return {
+        updatedAt: agents.reduce((last, a) => a.updatedAt > last ? a.updatedAt : last, ''),
+        agents: agents.map(a => ({
+          agentId: a.agentId,
+          parentId: a.parentId,
+          depth: a.depth ?? undefined,
+          name: a.name,
+          role: a.role,
+          status: a.status,
+          updatedAt: a.updatedAt,
+          summary: a.summary ?? undefined,
+          dispatchMeta: a.dispatchMetaJson ? (JSON.parse(a.dispatchMetaJson) as StoredDispatchMeta) : undefined,
+        })),
+      };
+    }
+    const path = join(this.stateDir, 'agents.json');
+    return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : null;
+  }
+
+  flushAgents(): void {
+    if (!this.agentsDirty) return;
+    atomicWriteJson(join(this.stateDir, 'agents.json'), this.loadAgentGraphSnapshot());
+    this.agentsDirty = false;
   }
 
   appendMessage(agentId: string, role: string, content: unknown): void {
@@ -209,6 +635,57 @@ export class RunStore {
       content: JSON.parse(r.content_json),
       createdAt: r.created_at,
     }));
+  }
+
+  saveAgentCheckpoint(checkpoint: Omit<AgentCheckpoint, 'updatedAt'>): void {
+    const updatedAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO agent_checkpoints (agent_id, turn, stop_reason, history_json, pending_input_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(agent_id) DO UPDATE SET
+           turn = excluded.turn,
+           stop_reason = excluded.stop_reason,
+           history_json = excluded.history_json,
+           pending_input_json = excluded.pending_input_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        checkpoint.agentId,
+        checkpoint.turn,
+        checkpoint.stopReason ?? null,
+        JSON.stringify(checkpoint.history),
+        checkpoint.pendingInput === undefined ? null : JSON.stringify(checkpoint.pendingInput),
+        updatedAt,
+      );
+  }
+
+  loadAgentCheckpoint(agentId: string): AgentCheckpoint | null {
+    const row = this.db
+      .prepare(
+        'SELECT agent_id, turn, stop_reason, history_json, pending_input_json, updated_at FROM agent_checkpoints WHERE agent_id = ?',
+      )
+      .get(agentId) as {
+      agent_id: string;
+      turn: number;
+      stop_reason: string | null;
+      history_json: string;
+      pending_input_json: string | null;
+      updated_at: string;
+    } | null;
+    if (!row) return null;
+    return {
+      agentId: row.agent_id,
+      turn: row.turn,
+      stopReason: row.stop_reason ?? undefined,
+      history: JSON.parse(row.history_json) as unknown[],
+      pendingInput: row.pending_input_json ? (JSON.parse(row.pending_input_json) as unknown) : undefined,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  deleteAgentCheckpoint(agentId: string): void {
+    this.db.prepare('DELETE FROM agent_checkpoints WHERE agent_id = ?').run(agentId);
   }
 
   appendAuditBriefAmendment(amendment: AuditBriefAmendment): void {
@@ -446,7 +923,10 @@ export class RunStore {
 
   appendEvent(event: Record<string, unknown>): void {
     const eventsPath = join(this.stateDir, 'events.jsonl');
-    appendFileSync(eventsPath, `${JSON.stringify(event)}\n`, 'utf8');
+    // An interrupted previous writer may have left a partial record.
+    const separator = !this.eventLogStarted && existsSync(eventsPath) ? '\n' : '';
+    appendFileSync(eventsPath, `${separator}${JSON.stringify(event)}\n`, 'utf8');
+    this.eventLogStarted = true;
   }
 
   listEvents(): Array<Record<string, unknown>> {
@@ -454,23 +934,10 @@ export class RunStore {
   }
 
   static readEvents(runDir: string): Array<Record<string, unknown>> {
-    const eventsPath = join(runDir, 'state', 'events.jsonl');
-    if (!existsSync(eventsPath)) return [];
-    const lines = readFileSync(eventsPath, 'utf8')
-      .split(/\r?\n/)
-      .filter((l) => l.trim().length > 0);
-    const out: Array<Record<string, unknown>> = [];
-    for (const line of lines) {
-      try {
-        out.push(JSON.parse(line) as Record<string, unknown>);
-      } catch {
-        // Ignore truncated trailing line
-      }
-    }
-    return out;
+    return Array.from(replayEvents(runDir));
   }
 
   close(): void {
-    this.db.close();
+    try { this.flushAgents(); } finally { this.db.close(); }
   }
 }

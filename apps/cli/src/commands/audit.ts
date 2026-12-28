@@ -1,71 +1,51 @@
 import { ShrikeEventBus, runAuditPipeline, type ShrikeEvent } from '@shrike/core';
 import { ModelRouter, loadConfig, resolveCoordinationRoot } from '@shrike/router';
-import type { FindingSeverity } from '@shrike/schema';
+import { FindingSeveritySchema, RunMetadataSchema } from '@shrike/schema';
 import { launchTui } from '@shrike/tui';
 
-function getFlagValue(args: string[], flag: string): string | undefined {
-  const idx = args.indexOf(flag);
-  if (idx >= 0 && idx + 1 < args.length) return args[idx + 1];
-  return undefined;
-}
+import { parseArgs } from 'node:util';
 
-function getAllFlagValues(args: string[], flag: string): string[] {
-  const values: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === flag && i + 1 < args.length) {
-      values.push(args[i + 1]!);
-    }
+export function parseAuditArgs(args: string[]) {
+  const { values, positionals } = parseArgs({
+    args, allowPositionals: true,
+    options: {
+      target: { type: 'string', short: 't', multiple: true },
+      config: { type: 'string' }, brief: { type: 'string' }, entry: { type: 'string' },
+      scope: { type: 'string' }, 'diff-base': { type: 'string' }, mode: { type: 'string' },
+      verify: { type: 'string' }, 'max-budget': { type: 'string' },
+      'non-interactive': { type: 'boolean', short: 'n' }, 'no-tui': { type: 'boolean' },
+      patch: { type: 'boolean' }, 'force-deep': { type: 'boolean' },
+      'fail-on': { type: 'string' }, format: { type: 'string' },
+      'runs-dir': { type: 'string' }, 'run-id': { type: 'string' },
+    },
+  });
+  const targets = [...(values.target ?? []), ...positionals];
+  const targetPath = targets.find(t => !/^https?:\/\//i.test(t));
+  if (!targetPath) throw new Error('Usage: shrike audit -t <target-path> [options]');
+  const maxBudgetUsd = values['max-budget'] === undefined ? undefined : Number(values['max-budget']);
+  if (maxBudgetUsd !== undefined && (!Number.isFinite(maxBudgetUsd) || maxBudgetUsd <= 0)) {
+    throw new Error('--max-budget must be a positive finite number');
   }
-  return values;
+  const shape = RunMetadataSchema.shape;
+  return {
+    targetPath, liveTargetUrl: targets.find(t => /^https?:\/\//i.test(t)),
+    configPath: values.config, briefPath: values.brief, entryFilter: values.entry,
+    scopeMode: shape.scopeMode.parse(values.scope ?? 'auto'), diffBase: values['diff-base'],
+    mode: shape.mode.parse(values.mode ?? 'deep'),
+    verifyMode: shape.verifyMode.optional().parse(values.verify),
+    failOn: FindingSeveritySchema.optional().parse(values['fail-on']),
+    formats: shape.formats.parse(values.format?.split(',').map(f => f.trim())),
+    maxBudgetUsd, nonInteractive: values['non-interactive'], noTui: values['no-tui'],
+    enablePatch: values.patch, forceDeep: values['force-deep'],
+    runsDir: values['runs-dir'], runId: values['run-id'],
+  };
 }
 
 export async function runAuditCommand(args: string[]): Promise<number> {
-  const targets = [
-    ...getAllFlagValues(args, '-t'),
-    ...getAllFlagValues(args, '--target'),
-  ];
-  if (targets.length === 0) {
-    const firstPositional = args.find((a) => !a.startsWith('-'));
-    if (firstPositional) targets.push(firstPositional);
-  }
-
-  const liveTargetUrl = targets.find((t) => /^https?:\/\//i.test(t));
-  const targetPath = targets.find((t) => !/^https?:\/\//i.test(t));
-
-  if (!targetPath) {
-    console.error(
-      'Usage: shrike audit -t <target-path> [--brief <file>] [--entry <spec>] [--scope auto|diff|full] [--diff-base <ref>] [--mode quick|standard|deep] [--verify auto|dynamic|static-only] [--max-budget <usd>] [--no-tui] [-n] [--fail-on high|medium] [--format md,json,sarif] [--config <path>] [--runs-dir <dir>] [--run-id <id>]',
-    );
-    return 1;
-  }
-
-  const configPath = getFlagValue(args, '--config');
-  const briefPath = getFlagValue(args, '--brief');
-  const entryFilter = getFlagValue(args, '--entry');
-  const scopeMode = (getFlagValue(args, '--scope') ?? 'auto') as 'auto' | 'diff' | 'full';
-  const diffBase = getFlagValue(args, '--diff-base');
-  const mode = (getFlagValue(args, '--mode') ?? 'deep') as 'quick' | 'standard' | 'deep';
-  const verifyMode = (getFlagValue(args, '--verify') ?? 'static-only') as 'auto' | 'dynamic' | 'static-only';
-  const maxBudgetRaw = getFlagValue(args, '--max-budget');
-  const maxBudgetUsd = maxBudgetRaw ? Number(maxBudgetRaw) : undefined;
-  const nonInteractive = args.includes('-n') || args.includes('--non-interactive');
-  const noTui = args.includes('--no-tui');
-  const enablePatch = args.includes('--patch');
-  const forceDeep = args.includes('--force-deep');
-  const failOn = (getFlagValue(args, '--fail-on') ?? 'high') as FindingSeverity;
-  const formatRaw = getFlagValue(args, '--format');
-  const formats = formatRaw
-    ? (formatRaw.split(',').map((s) => s.trim()).filter(Boolean) as Array<'md' | 'json' | 'sarif'>)
-    : undefined;
-  const runsDir = getFlagValue(args, '--runs-dir');
-  const runId = getFlagValue(args, '--run-id');
-
-  if (maxBudgetUsd !== undefined && (!Number.isFinite(maxBudgetUsd) || maxBudgetUsd <= 0)) {
-    console.error('--max-budget must be a positive finite number');
-    return 1;
-  }
-
   try {
+    const { targetPath, liveTargetUrl, configPath, briefPath, entryFilter, scopeMode, diffBase,
+      mode, verifyMode, failOn, formats, maxBudgetUsd, nonInteractive, noTui, enablePatch,
+      forceDeep, runsDir, runId } = parseAuditArgs(args);
     if (!nonInteractive && !noTui && process.stdin.isTTY && process.stdout.isTTY) {
       if (configPath) {
         loadConfig(configPath);
@@ -134,14 +114,19 @@ export async function runAuditCommand(args: string[]): Promise<number> {
           console.error(`[${ts}] completed units=${ev.unitsAudited} active_findings=${ev.activeFindings}`);
           break;
         case 'run:failed':
-          console.error(`[${ts}] failed: ${ev.error}`);
+          console.error(`[${ts}] ${ev.status ?? 'failed'}: ${ev.error}`);
           break;
         default:
           break;
       }
     });
 
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    process.once('SIGINT', cancel);
+    process.once('SIGTERM', cancel);
     const result = await runAuditPipeline({
+      signal: controller.signal,
       targetPath,
       config,
       router,
@@ -161,10 +146,13 @@ export async function runAuditCommand(args: string[]): Promise<number> {
       enablePatch,
       forceDeep,
       eventBus,
+    }).finally(() => {
+      process.off('SIGINT', cancel);
+      process.off('SIGTERM', cancel);
     });
 
     const active = result.findings.filter((f) => f.state !== 'RuledOut');
-    console.log(`Audit completed: ${result.runId}`);
+    console.log(`Audit ${result.meta.status}: ${result.runId}`);
     console.log(`  Run dir:        ${result.runDir}`);
     console.log(`  Units audited:  ${result.unitsAudited}`);
     if (result.routingSummary) {

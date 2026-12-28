@@ -46,7 +46,10 @@ bun run shrike bench run --suite golden --label static-v1 --engine static-baseli
 # 人工确认外部前置条件并增量重判
 bun run shrike confirm <run-id>
 
-# 断点续跑
+# 只读查看最近一次运行的阶段耗时、采样内存、费用与任务完成率
+bun run shrike stats --json
+
+# 继续已有运行，继承原门禁及累计费用
 bun run shrike resume [run-id]
 
 # 查看与合入通过异构盲审的安全补丁
@@ -60,5 +63,6 @@ bun run shrike patch apply <run-id> <finding-id> --dry-run
 ```bash
 cargo test --workspace --offline
 bun run typecheck
-bun test
+bun run test
+bun run bench:store
 ```

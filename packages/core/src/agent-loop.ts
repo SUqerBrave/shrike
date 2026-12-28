@@ -1,6 +1,7 @@
 import type { ToolBus, ToolContext } from '@shrike/mcp-server';
-import { TurnRecovery, type AgentInputMessage, type AgentSession, type ModelRouter } from '@shrike/router';
+import { TurnRecovery, type AgentHistoryEntry, type AgentInputMessage, type AgentSession, type ModelRouter } from '@shrike/router';
 import type { Finding, RetryConfig } from '@shrike/schema';
+import type { RunControl } from './run-control';
 import type { ShrikeEventBus } from './events';
 
 export interface AgentLoopOptions {
@@ -20,8 +21,13 @@ export interface AgentLoopOptions {
   readonly retryConfig?: () => RetryConfig;
   readonly retryRandom?: () => number;
   readonly signal?: AbortSignal;
+  readonly control?: RunControl;
   readonly eventBus?: ShrikeEventBus;
   readonly runId?: string;
+  readonly initialTurn?: number;
+  readonly initialHistory?: readonly AgentHistoryEntry[];
+  readonly initialPendingInput?: AgentInputMessage;
+  readonly continueInstruction?: string;
 }
 
 export interface AgentLoopResult {
@@ -70,9 +76,32 @@ function summarizeToolArgs(args: Record<string, unknown>): string {
 }
 
 export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopResult> {
-  let turns = 0;
+  const signal = opts.control?.signal ?? opts.signal;
+  let turns = opts.initialTurn ?? 0;
   let finalText = '';
-  const pendingInputs: AgentInputMessage[] = [{ role: 'user', content: opts.initialInput }];
+  const pendingInputs: AgentInputMessage[] = [];
+  if (opts.initialHistory && opts.initialHistory.length > 0 && opts.session.importHistory) {
+    opts.session.importHistory(opts.initialHistory);
+  }
+  if (opts.initialPendingInput) {
+    const instr = opts.continueInstruction?.trim();
+    if (instr && opts.initialPendingInput.role === 'tool_result') {
+      pendingInputs.push({
+        ...opts.initialPendingInput,
+        content: `${opts.initialPendingInput.content}\n\n${instr}`,
+      });
+    } else if (instr && opts.initialPendingInput.role === 'tool_results' && opts.initialPendingInput.results.length > 0) {
+      const results = [...opts.initialPendingInput.results];
+      const last = results[results.length - 1]!;
+      results[results.length - 1] = { ...last, content: `${last.content}\n\n${instr}` };
+      pendingInputs.push({ role: 'tool_results', results });
+    } else {
+      pendingInputs.push(opts.initialPendingInput);
+      if (instr) pendingInputs.push({ role: 'user', content: instr });
+    }
+  } else {
+    pendingInputs.push({ role: 'user', content: opts.continueInstruction ?? opts.initialInput });
+  }
   let warned80 = false;
   let warned95 = false;
   let warnedTurns = false;
@@ -82,6 +111,22 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
   let effectiveMaxTurns = opts.maxTurns;
   let graceUsed = 0;
   const maxGrace = opts.submitGraceTurns ?? 2;
+  let inFlightInput: AgentInputMessage | undefined;
+  const persistCheckpoint = (stopReason?: string) => {
+    try {
+      const history = opts.session.exportHistory?.();
+      if (!history || history.length === 0) return;
+      opts.toolContext.runStore.saveAgentCheckpoint({
+        agentId: opts.toolContext.agentId,
+        turn: turns,
+        stopReason,
+        history: [...history],
+        pendingInput: pendingInputs[0] ?? inFlightInput,
+      });
+    } catch {
+      // Checkpoint persistence is best-effort and must not abort the audit loop.
+    }
+  };
   const recordResponse = (session: AgentSession, status: number, headers: Headers) => {
     const readCount = (key: string) => {
       const value = headers.get(`x-ratelimit-${key}-requests`) ?? headers.get(`anthropic-ratelimit-requests-${key}`);
@@ -101,7 +146,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
   const turnWarnThreshold = Math.max(3, Math.ceil(opts.maxTurns * 0.25));
   const recovery = new TurnRecovery({
     session: opts.session,
-    signal: opts.signal,
+    signal,
     retryConfig: opts.retryConfig,
     maxTransientTurnRetries: opts.maxTransientTurnRetries,
     retryBackoffBaseMs: opts.retryBackoffBaseMs,
@@ -113,11 +158,13 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
       : undefined,
     onResponse: recordResponse,
     onUsage: (session, usage) => {
+      const billing = opts.router.config.providers[session.providerId]?.billing ?? 'metered_usd';
+      if (billing === 'metered_usd') opts.control?.charge(usage.estimatedUsd ?? 0);
       opts.router.ledger.record({
         providerId: session.providerId,
         modelId: session.modelId,
         role: opts.toolContext.role,
-        billing: opts.router.config.providers[session.providerId]?.billing ?? 'metered_usd',
+        billing,
         usage,
       });
       opts.eventBus?.emit({
@@ -131,7 +178,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
         outputTokens: usage.outputTokens,
         cacheReadTokens: usage.cacheReadTokens ?? 0,
         estimatedUsd: usage.estimatedUsd ?? 0,
-        totalUsd: opts.router.ledger.getTotalUsd(),
+        totalUsd: opts.control?.spentUsd ?? opts.router.ledger.getTotalUsd(),
       });
     },
     onNotice: (text, retryAttempt) => {
@@ -156,12 +203,19 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
     },
   });
 
+  const stopped = (): AgentLoopResult => {
+    const stopReason = opts.control?.reason === 'budget_exceeded' ? 'budget_exceeded' : 'aborted';
+    persistCheckpoint(stopReason);
+    return { turns, completed: false, finalText, stopReason };
+  };
   while (turns < effectiveMaxTurns) {
+    if (signal?.aborted) return stopped();
     if (
       opts.maxWallClockSec &&
       opts.maxWallClockSec > 0 &&
       Date.now() - loopStartedMs >= opts.maxWallClockSec * 1000
     ) {
+      persistCheckpoint('wall_clock_exceeded');
       return {
         turns,
         completed: false,
@@ -185,8 +239,9 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
 
     // Budget guard (applies to metered_usd providers); warnings ride inline instead of burning a turn
     if (opts.maxBudgetUsd && opts.maxBudgetUsd > 0) {
-      const ratio = opts.router.ledger.getTotalUsd() / opts.maxBudgetUsd;
+      const ratio = (opts.control?.spentUsd ?? opts.router.ledger.getTotalUsd()) / opts.maxBudgetUsd;
       if (ratio >= 1.0) {
+        persistCheckpoint('budget_exceeded');
         return {
           turns,
           completed: false,
@@ -204,13 +259,17 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
     }
 
     const inputToSend = pendingInputs.shift()!;
+    inFlightInput = inputToSend;
     opts.toolContext.runStore.appendMessage(opts.toolContext.agentId, inputToSend.role, inputToSend);
 
     const recoveredTurn = await recovery.run(inputToSend);
+    if (signal?.aborted) return stopped();
     if (recoveredTurn.wallClockExceeded) {
+      persistCheckpoint('wall_clock_exceeded');
       return { turns, completed: false, finalText, stopReason: 'wall_clock_exceeded' };
     }
     if (recoveredTurn.aborted) {
+      persistCheckpoint('aborted');
       return {
         turns,
         completed: false,
@@ -219,6 +278,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
         error: recoveredTurn.error ?? 'cancelled',
       };
     }
+    inFlightInput = undefined;
     const toolCalls = recoveredTurn.toolCalls;
     const turnText = recoveredTurn.text;
     const turnError = recoveredTurn.error;
@@ -235,6 +295,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
     }
 
     if (turnError) {
+      persistCheckpoint('error');
       return {
         turns,
         completed: false,
@@ -258,6 +319,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
     let hadFailedSubmission = false;
     const turnResults: Array<{ toolCallId: string; name: string; content: string }> = [];
     for (const call of toolCalls) {
+      if (signal?.aborted) return stopped();
       if (call.repairError) {
         if (SUBMISSION_TOOLS.has(call.name)) {
           hadFailedSubmission = true;
@@ -407,6 +469,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
     }
 
     if (finishedByTool) {
+      opts.toolContext.runStore.deleteAgentCheckpoint(opts.toolContext.agentId);
       return {
         turns,
         completed: true,
@@ -414,8 +477,10 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
         stopReason: 'completed_by_tool',
       };
     }
+    persistCheckpoint();
   }
 
+  persistCheckpoint('max_turns');
   return {
     turns,
     completed: false,

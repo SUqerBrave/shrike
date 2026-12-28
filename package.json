@@ -9,6 +9,10 @@
   ],
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "bench:monitor": "bun scripts/bench-monitor.ts",
+    "bench:store": "bun scripts/bench-run-store.ts",
+    "bench:e2e": "bun scripts/bench-e2e.ts",
+    "bench:dispatch": "bun scripts/bench-dispatch.ts",
     "test": "bun test --timeout 60000",
     "build:rust": "cargo build --workspace --offline",
     "build:rust:release": "cargo build --workspace --release --offline",

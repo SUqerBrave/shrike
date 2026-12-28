@@ -10,6 +10,7 @@ import {
 } from '@shrike/schema';
 import type { RunStore } from '@shrike/store';
 import { WorktreeSession, type WorktreeCheckResult } from '@shrike/worktree';
+import type { RunControl } from './run-control';
 import { runAgentLoop } from './agent-loop';
 import type { AgentCoordinator } from './coordinator';
 import type { ShrikeEventBus } from './events';
@@ -28,6 +29,7 @@ export async function runPatchAndBlindReviewStage(opts: {
   coordinator: AgentCoordinator;
   toolBus: ToolBus;
   units: readonly AuditUnit[];
+  control?: RunControl;
   eventBus?: ShrikeEventBus;
 }): Promise<PatchStageSummary> {
   const candidates = opts.runStore
@@ -44,6 +46,7 @@ export async function runPatchAndBlindReviewStage(opts: {
   const worktreeBaseDir = join(opts.runStore.runDir, 'worktrees');
 
   for (const finding of candidates) {
+    if (opts.control?.reason) break;
     const wt = await WorktreeSession.create({
       repoRoot: opts.repoRoot,
       worktreeBaseDir,
@@ -64,6 +67,7 @@ export async function runPatchAndBlindReviewStage(opts: {
       });
 
       const authorSession = await opts.router.spawnForRole('patch_author', {
+        signal: opts.control?.signal,
         runId: opts.runId,
         agentId: authorId,
         systemPrompt:
@@ -105,7 +109,8 @@ export async function runPatchAndBlindReviewStage(opts: {
         },
         router: opts.router,
         maxTurns: resolveMaxTurnsForRole(opts.config.budget, 'patch_author'),
-        maxBudgetUsd: opts.config.budget.maxUsd,
+        control: opts.control,
+        maxBudgetUsd: opts.control?.limitUsd ?? opts.config.budget.maxUsd,
         maxWallClockSec: opts.config.budget.maxWallClockSecPerAgent,
         submitGraceTurns: opts.config.budget.submitGraceTurns,
         retryConfig: () => opts.router.config.retry,
@@ -114,6 +119,10 @@ export async function runPatchAndBlindReviewStage(opts: {
         });
       } finally {
         await authorSession.close();
+      }
+      if (opts.control?.reason) {
+        opts.coordinator.setStatus(authorId, 'stopped', opts.control.reason);
+        break;
       }
       opts.coordinator.setStatus(authorId, 'completed');
 
@@ -157,6 +166,7 @@ export async function runPatchAndBlindReviewStage(opts: {
 
       const resolvedReviewer = opts.router.resolveRole('patch_reviewer');
       const reviewerSession = await opts.router.spawnForRole('patch_reviewer', {
+        signal: opts.control?.signal,
         runId: opts.runId,
         agentId: reviewerId,
         systemPrompt:
@@ -201,7 +211,8 @@ export async function runPatchAndBlindReviewStage(opts: {
         },
         router: opts.router,
         maxTurns: resolveMaxTurnsForRole(opts.config.budget, 'patch_reviewer'),
-        maxBudgetUsd: opts.config.budget.maxUsd,
+        control: opts.control,
+        maxBudgetUsd: opts.control?.limitUsd ?? opts.config.budget.maxUsd,
         maxWallClockSec: opts.config.budget.maxWallClockSecPerAgent,
         submitGraceTurns: opts.config.budget.submitGraceTurns,
         retryConfig: () => opts.router.config.retry,
@@ -212,6 +223,10 @@ export async function runPatchAndBlindReviewStage(opts: {
         await reviewerSession.close();
       }
 
+      if (opts.control?.reason) {
+        opts.coordinator.setStatus(reviewerId, 'stopped', opts.control.reason);
+        break;
+      }
       // Extract submitted review from reviewer tool_result log
       const msgs = opts.runStore.listMessages(reviewerId).slice(reviewMessagesStart);
       for (const m of msgs) {

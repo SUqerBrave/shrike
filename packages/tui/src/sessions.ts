@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { RunMetadataSchema } from '@shrike/schema';
-import { RunStore } from '@shrike/store';
+import { replayEvents } from '@shrike/store';
 import type { SessionEntry, TuiState } from './state';
 
 function display(value: unknown): string {
@@ -107,12 +107,16 @@ export function matchingSessions(state: TuiState): SessionEntry[] {
 }
 
 export function sessionTimeline(session: SessionEntry): string[] {
-  const events = RunStore.readEvents(session.dir);
+  let count = 0;
+  let omitted = 0;
   const lines: string[] = [];
   let input = 0;
   let output = 0;
-  for (const event of events) {
-    if (!event) continue;
+  for (const event of replayEvents(session.dir)) {
+    count++;
+    if (lines.length > 1000) {
+      omitted += lines.splice(0, 250).length;
+    }
     const time = new Date(String(event.timestamp)).toLocaleTimeString('en-GB');
     if (event.type === 'usage:updated') {
       input += Number(event.inputTokens) || 0;
@@ -128,5 +132,6 @@ export function sessionTimeline(session: SessionEntry): string[] {
       lines.push(`${time}  ${event.type}`);
     }
   }
-  return [session.label, `${events.length} events · tokens ${input} in / ${output} out`, ...lines.reverse()];
+  if (omitted) lines.unshift(`… ${omitted} older entries omitted`);
+  return [session.label, `${count} events · tokens ${input} in / ${output} out`, ...lines.reverse()];
 }

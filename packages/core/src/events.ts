@@ -1,4 +1,5 @@
 import type { FindingCategory, FindingSeverity, FindingState, ModelRole } from '@shrike/schema';
+import type { StoredDispatchMeta } from '@shrike/store';
 import type { AgentStatus } from './coordinator';
 
 export type AuditStageName = 'static' | 'brief' | 'audit' | 'verify' | 'patch' | 'report';
@@ -37,15 +38,18 @@ export type ShrikeEventPayload =
       readonly type: 'agent:registered';
       readonly agentId: string;
       readonly parentId: string | null;
+      readonly depth?: number;
       readonly name: string;
       readonly role: ModelRole;
       readonly status: AgentStatus;
+      readonly dispatchMeta?: StoredDispatchMeta;
     }
   | {
       readonly type: 'agent:status';
       readonly agentId: string;
       readonly status: AgentStatus;
       readonly summary?: string;
+      readonly dispatchMeta?: StoredDispatchMeta;
     }
   | {
       readonly type: 'agent:turn';
@@ -113,6 +117,8 @@ export type ShrikeEventPayload =
     }
   | {
       readonly type: 'run:failed';
+      readonly status?: 'failed' | 'partial' | 'paused' | 'cancelled';
+      readonly exitCode?: number;
       readonly error: string;
     };
 
@@ -122,11 +128,17 @@ export type ShrikeEventListener = (event: ShrikeEvent) => void;
 export interface ShrikeEventBusOptions {
   readonly runId?: string;
   readonly maxBuffer?: number;
+  readonly initialSeq?: number;
   readonly onPersist?: (event: ShrikeEvent) => void;
 }
 
 export class ShrikeEventBus {
   private seq = 0;
+  private persistenceErrors = 0;
+
+  get failedWrites(): number {
+    return this.persistenceErrors;
+  }
   private readonly defaultRunId: string;
   private readonly maxBuffer: number;
   private readonly listeners = new Set<ShrikeEventListener>();
@@ -134,6 +146,7 @@ export class ShrikeEventBus {
   private persistSinks: Array<(event: ShrikeEvent) => void> = [];
 
   constructor(opts: ShrikeEventBusOptions = {}) {
+    this.seq = opts.initialSeq ?? 0;
     this.defaultRunId = opts.runId ?? 'unknown';
     this.maxBuffer = opts.maxBuffer ?? 500;
     if (opts.onPersist) {
@@ -165,7 +178,8 @@ export class ShrikeEventBus {
       try {
         sink(event);
       } catch {
-        // Persistence errors must never abort the audit loop
+        this.persistenceErrors++;
+        if (this.persistenceErrors === 1) console.warn('Event persistence failed. Run history may be incomplete.');
       }
     }
     for (const listener of this.listeners) {

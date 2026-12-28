@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -415,11 +415,11 @@ describe('Config writer, presets, and OMP-style interactive shrike models CLI', 
 describe('Turn budgeting, list_files, explicit schema, inline countdown, and grace turns', () => {
   test('resolveMaxTurnsForRole returns per-role overrides from config.example.yml and falls back cleanly', () => {
     const { config } = loadConfig(EXAMPLE_CONFIG);
-    expect(resolveMaxTurnsForRole(config.budget, 'auditor_deep')).toBe(60);
+    expect(resolveMaxTurnsForRole(config.budget, 'auditor_deep')).toBe(90);
     expect(resolveMaxTurnsForRole(config.budget, 'poc_verifier')).toBe(80);
     expect(resolveMaxTurnsForRole(config.budget, 'patch_author')).toBe(25);
     expect(resolveMaxTurnsForRole(config.budget, 'patch_reviewer')).toBe(15);
-    expect(resolveMaxTurnsForRole(config.budget, 'sast_triage')).toBe(30);
+    expect(resolveMaxTurnsForRole(config.budget, 'sast_triage')).toBe(60);
     expect(resolveMaxTurnsForRole(config.budget, 'brief_architect')).toBe(20);
 
     const stripped = {
@@ -733,6 +733,8 @@ describe('Turn budgeting, list_files, explicit schema, inline countdown, and gra
     const store3 = new RunStore(makeTempDir('shrike-wcwarn-'), 'wcw');
     const seenWcInputs: AgentInputMessage[] = [];
     let wcTurn = 0;
+    // Advance the test clock explicitly so OS scheduling cannot turn the warning into a timeout.
+    let wallTime = Date.now();
     const session3: AgentSession = {
       sessionId: 'swcw',
       providerId: 'mock',
@@ -742,7 +744,7 @@ describe('Turn budgeting, list_files, explicit schema, inline countdown, and gra
         seenWcInputs.push(input);
         wcTurn += 1;
         if (wcTurn === 1) {
-          await Bun.sleep(50);
+          wallTime += 50;
           yield {
             type: 'tool_call',
             payload: { id: 'l1', name: 'list_files', argumentsRaw: '{}', parsedArguments: {} },
@@ -760,6 +762,7 @@ describe('Turn budgeting, list_files, explicit schema, inline countdown, and gra
       async cancel() {},
       async close() {},
     };
+    const clock = spyOn(Date, 'now').mockImplementation(() => wallTime);
     const r3 = await runAgentLoop({
       session: session3,
       initialInput: 'audit',
@@ -776,7 +779,7 @@ describe('Turn budgeting, list_files, explicit schema, inline countdown, and gra
       router: new ModelRouter(config),
       maxTurns: 20,
       maxWallClockSec: 0.06,
-    });
+    }).finally(() => clock.mockRestore());
     expect(r3.completed).toBe(true);
     expect(seenWcInputs[1]?.role).toBe('tool_result');
     if (seenWcInputs[1]?.role === 'tool_result') {

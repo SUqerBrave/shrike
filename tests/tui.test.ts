@@ -356,9 +356,22 @@ describe('OMP-style @shrike/tui helpers, composer, overlays, and Model Hub', () 
       expect(stripAnsi(renderFrame(ctrl.state, 80, 20))).toContain('8 MED');
       await ctrl.executeCommand('/findings');
       await ctrl.handleKey({ name: 'up', raw: '' });
-      expect(stripAnsi(renderFrame(ctrl.state, 80, 20))).toContain('Example 8');
+      const narrow = stripAnsi(renderFrame(ctrl.state, 80, 20));
+      expect(narrow).toContain('› MED   Example 8');
+      expect(narrow).toContain('详情  8/8');
+      expect(narrow).toContain('调用链');
+      expect(narrow).toContain('根因');
       for (let i = 0; i < 6; i++) await ctrl.handleKey({ name: 'pagedown', raw: '' });
       expect(stripAnsi(renderFrame(ctrl.state, 80, 20))).toContain('Example fix');
+
+      ctrl.setViewport(120, 24);
+      await ctrl.handleKey({ name: 'down', raw: '' });
+      const wide = stripAnsi(renderFrame(ctrl.state, 120, 24)).split('\n');
+      expect(wide.some(line => /列表  1\/8.*│  详情/.test(line))).toBe(true);
+      expect(wide.some(line => /› MED   Example 1.*│  Example 1/.test(line))).toBe(true);
+      expect(wide.every(line => displayWidth(line) <= 120)).toBe(true);
+      for (let i = 0; i < 4; i++) await ctrl.handleKey({ name: 'pagedown', raw: '' });
+      expect(stripAnsi(renderFrame(ctrl.state, 120, 24))).toContain('Example fix');
     } finally {
       ctrl.dispose();
       store.close();

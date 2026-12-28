@@ -338,14 +338,34 @@ export const PatchReviewSchema = z.object({
 });
 export type PatchReview = z.infer<typeof PatchReviewSchema>;
 
+export const TargetGitRevisionSchema = z.object({
+  commit: z.string().min(1),
+  branch: z.string().optional(),
+  dirty: z.boolean(),
+});
+export type TargetGitRevision = z.infer<typeof TargetGitRevisionSchema>;
+
 export const RunMetadataSchema = z.object({
   runId: z.string().min(1),
   targets: z.array(z.string()).min(1),
   mode: z.enum(['quick', 'standard', 'deep']),
   verifyMode: z.enum(['auto', 'dynamic', 'static-only']),
   scopeMode: z.enum(['auto', 'diff', 'full']),
-  status: z.enum(['running', 'paused', 'completed', 'failed']),
+  status: z.enum(['running', 'paused', 'cancelled', 'completed', 'partial', 'failed']),
+  formats: z.array(z.enum(['md', 'json', 'sarif'])).optional(),
+  workers: z.object({
+    total: z.number().int().nonnegative(),
+    completed: z.number().int().nonnegative(),
+    unfinished: z.array(z.string()),
+  }).optional(),
   pauseReason: z.string().optional(),
+  reportVersion: z.number().int().positive().optional(),
+  gitRevision: TargetGitRevisionSchema.optional(),
+  configSnapshot: z.record(z.string(), z.unknown()).optional(),
+  spentUsd: z.number().nonnegative().optional(),
+  maxBudgetUsd: z.number().positive().nullable().optional(),
+  nonInteractive: z.boolean().optional(),
+  failOn: FindingSeveritySchema.optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });

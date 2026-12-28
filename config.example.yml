@@ -282,15 +282,22 @@ budget:
   maxTurnsPerAgent: 40              # 兜底默认值（当 maxTurnsByRole 未覆盖时使用）
   maxTurnsByRole:                   # 按角色分档配额（借鉴 Strix/Shannon）
     brief_architect: 20
-    sast_triage: 30
-    auditor_deep: 60
+    sast_triage: 60
+    auditor_deep: 90
     poc_verifier: 80
     patch_author: 25
     patch_reviewer: 15
     smol: 15
-  maxWallClockSecPerAgent: 600      # 单 Agent 墙钟时间熔断（秒）；null 表示不限制
+  maxWallClockSecPerAgent: 1800     # 单 Agent 墙钟时间熔断（秒）；null 表示不限制
   submitGraceTurns: 2               # 最后一轮提交校验失败时自动给予的自纠轮次
   warnThresholds: [0.8, 0.95]
+
+dispatch:
+  enabled: true                     # 启用动态调查与验证派发闸门 (Follow-up Dispatch)
+  maxDelegationDepth: 2             # root(0) -> auditor(1) -> follow-up/verifier(2)
+  maxDynamicTasksPerRun: 24         # 单次审计动态派生任务上限（防裂变）
+  maxConcurrentVerifiers: 2         # 并行 PoC 验证上限（避免打爆沙箱资源）
+  autoVerifyStaticConfirmed: true   # submit_finding 达到 StaticConfirmed 时自动入队验证
 
 reporting:
   runsDir: .shrike/runs

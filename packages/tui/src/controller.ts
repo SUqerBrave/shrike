@@ -1,4 +1,6 @@
-import { providerSettings } from './request-settings';
+import { AuditEventView, shortTime } from './audit-events';
+import { LoginOverlayController } from './login-controller';
+import { ModelHubController } from './model-hub-controller';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -7,38 +9,31 @@ import { BenchmarkRunResultSchema, loadBenchmarkSuite, runBenchmarkSuite } from 
 import {
   ShrikeEventBus,
   applyPreconditionDecisions,
+  continueAgent,
+  resumeAuditRun,
   runAuditPipeline,
-  type ShrikeEvent,
 } from '@shrike/core';
 import { nativeStatus } from '@shrike/native';
 import {
-  BUILTIN_LOGIN_PROVIDERS,
   CONFIG_PROFILES,
   ModelRouter,
   applyConfigProfile,
-  buildProviderConfigFromLogin,
   discoverAllProviderModels,
   getDefaultAuthStore,
   getLoginProviderDef,
   hydrateCatalogFromCache,
   loadConfigFromYamlString,
-  maskSecret,
   registerLoggedInProviderInConfig,
   refreshProcessProviderRates,
-  updateProcessProviderLimits,
   resolveCoordinationRoot,
-  resolveProviderAuth,
   saveConfig,
-  validateApiKeyEndpoint,
   type AuthStore,
   type ConfigProfileName,
-  type LoginProviderDef,
 } from '@shrike/router';
 import {
   ALL_MODEL_ROLES,
   EffortSchema,
   ModelRoleNameSchema,
-  PolicyZoneNameSchema,
   validatePolicyZoneIsolation,
   type EffortLevel,
   type ModelRole,
@@ -51,16 +46,12 @@ import { listSessions, loadView, matchingSessions, runRoots, saveView, sessionDi
 import {
   computeSplitLayout,
   findingDetailLines,
-  findingPageSize,
+  findingLayout,
   flattenAgentTree,
-  getFilteredModelCandidates,
-} from './renderer';
+} from './layout';
 import type {
-  ModelHubTab,
   OverlayKind,
   TranscriptBlockKind,
-  TuiAgentItem,
-  TuiAgentLogEntry,
   TuiAutoAuditOptions,
   TuiBenchRunSummary,
   TuiState,
@@ -70,13 +61,6 @@ import type {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, '../../..');
 const TEMPLATE_PATH = resolve(REPO_ROOT, 'config.example.yml');
-
-const EFFORTS: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh'];
-const MODEL_HUB_TABS: readonly ModelHubTab[] = ['roles', 'providers', 'presets', 'requests'];
-
-function shortTime(): string {
-  return new Date().toTimeString().slice(0, 8);
-}
 
 function tabToOverlay(tab?: TuiTab): OverlayKind | null {
   switch (tab) {
@@ -189,11 +173,14 @@ export class TuiController {
   private readonly fetchImpl?: typeof fetch;
   private readonly cachePath?: string;
   private readonly authStore?: AuthStore;
+  private readonly loginOverlay: LoginOverlayController;
+  private readonly modelHub: ModelHubController;
   private readonly eventBus = new ShrikeEventBus({ runId: 'tui' });
   private unsubscribeBus: () => void;
   private nextBlockId = 1;
   private hasDiscoveredOnce = false;
   private ready = false;
+  private activeAudit?: AbortController;
 
   constructor(opts: TuiControllerOptions = {}) {
     const loaded = loadInitialConfig(opts.configPath);
@@ -299,7 +286,30 @@ export class TuiController {
       shouldQuit: false,
     };
 
-    this.unsubscribeBus = this.eventBus.subscribe((ev) => this.applyEvent(ev));
+    this.loginOverlay = new LoginOverlayController({
+      state: this.state,
+      authStore: this.authStore,
+      fetchImpl: this.fetchImpl,
+      notify: () => this.notify(),
+      appendBlock: (kind, lines, title) => this.appendBlock(kind, lines, title),
+      refreshModelCatalog: (providerId) => this.refreshModelCatalog(providerId),
+    });
+    this.modelHub = new ModelHubController({
+      state: this.state,
+      notify: () => this.notify(),
+      refreshAuthStatus: () => this.refreshAuthStatus(),
+      saveCurrentConfig: () => this.saveCurrentConfig(),
+      refreshModelCatalog: (providerId) => this.refreshModelCatalog(providerId),
+      runLiveRouterTest: () => this.runLiveRouterTest(),
+      openLoginOverlay: (providerId) => this.openLoginOverlay(providerId),
+      logoutProvider: (providerId, accountLabel) => this.logoutProvider(providerId, accountLabel),
+    });
+
+    const view = new AuditEventView(
+      this.state, () => this.notify(), () => this.refreshCurrentRunArtifacts(),
+      (kind, lines, title) => this.appendBlock(kind, lines, title),
+    );
+    this.unsubscribeBus = this.eventBus.subscribe(ev => view.applyEvent(ev));
     this.appendBlock(
       'system',
       [
@@ -319,19 +329,7 @@ export class TuiController {
   }
 
   refreshAuthStatus(): void {
-    const map: Record<string, { source: string; detail: string; expired?: boolean }> = {};
-    const store = this.authStore;
-    for (const def of BUILTIN_LOGIN_PROVIDERS) {
-      const cfg = this.state.config.providers[def.id] ?? buildProviderConfigFromLogin(def);
-      const res = resolveProviderAuth(def.id, cfg, store);
-      map[def.id] = { source: res.source, detail: res.detail, expired: res.expired };
-    }
-    for (const [pid, cfg] of Object.entries(this.state.config.providers)) {
-      const res = resolveProviderAuth(pid, cfg, store);
-      map[pid] = { source: res.source, detail: res.detail, expired: res.expired };
-    }
-    this.state.authStatusMap = map;
-    this.notify();
+    this.loginOverlay.refreshAuthStatus();
   }
 
   private notify(): void {
@@ -358,19 +356,6 @@ export class TuiController {
     this.state.viewportRows = Math.max(20, rows);
   }
 
-  private getOrCreateAgent(agentId: string): TuiAgentItem | undefined {
-    return this.state.agents.find((a) => a.agentId === agentId);
-  }
-
-  private appendAgentLog(agentId: string, kind: TuiAgentLogEntry['kind'], text: string): void {
-    const agent = this.getOrCreateAgent(agentId);
-    if (!agent) return;
-    agent.logs.push({ ts: shortTime(), kind, text });
-    if (agent.logs.length > 250) {
-      agent.logs.shift();
-    }
-  }
-
   private ensureAgentSelectionVisible(): void {
     const flat = flattenAgentTree(this.state.agents);
     const items: Array<string | null> = [null, ...flat.map((x) => x.agent.agentId)];
@@ -384,225 +369,6 @@ export class TuiController {
       this.state.agentListScroll = selIdx - layout.innerH + 1;
     }
     this.state.agentListScroll = Math.max(0, Math.min(this.state.agentListScroll, maxScroll));
-  }
-
-  private requestStatsFor(modelRef: string) {
-    const stats = this.state.requestStats;
-    if (!stats.has(modelRef)) {
-      stats.set(modelRef, { responses: 0, forbidden: 0, limited: 0, retries: 0 });
-    }
-    return stats.get(modelRef)!;
-  }
-
-  private applyEvent(ev: ShrikeEvent): void {
-    switch (ev.type) {
-      case 'run:started':
-        this.state.auditRunning = true;
-        this.state.currentRunId = ev.runId;
-        this.state.currentStage = 'starting';
-        this.state.splitAgentView = true;
-        this.state.agents = [];
-        this.state.requestStats.clear();
-        this.state.requestOffset = 0;
-        this.state.selectedAgentId = null;
-        this.state.agentListScroll = 0;
-        this.state.detailScrollOffset = 0;
-        this.state.findings = [];
-        this.state.selectedFindingIdx = 0;
-        this.state.findingScroll = 0;
-        this.state.preconditions = [];
-        this.state.selectedPreconditionIdx = 0;
-        this.state.findingsError = undefined;
-        this.state.patchDiffPreview = '';
-        this.state.stats = {
-          inputTokens: 0,
-          outputTokens: 0,
-          cacheReadTokens: 0,
-          estimatedUsd: 0,
-          startedAtMs: Date.now(),
-        };
-        this.appendBlock(
-          'system',
-          [`Run ${ev.runId} started on ${ev.targetPath} (${ev.mode}/${ev.verifyMode})`],
-        );
-        break;
-      case 'stage:changed':
-        this.state.currentStage = ev.stage;
-        this.appendBlock('system', [`[${ev.stage}] ${ev.detail}`]);
-        break;
-      case 'routing:classified':
-        this.appendBlock('system', [
-          `route ${ev.unitId} (${ev.entry}) → ${ev.tier.toUpperCase()} (${ev.reasons[0] ?? ''})`,
-        ]);
-        break;
-      case 'routing:escalated':
-        this.appendBlock('system', [`escalated ${ev.unitId} → auditor_deep: ${ev.reason}`]);
-        break;
-      case 'agent:registered': {
-        const idx = this.state.agents.findIndex((a) => a.agentId === ev.agentId);
-        if (idx >= 0) {
-          const prev = this.state.agents[idx]!;
-          prev.parentId = ev.parentId;
-          prev.name = ev.name;
-          prev.role = ev.role;
-          prev.status = ev.status;
-        } else {
-          this.state.agents.push({
-            agentId: ev.agentId,
-            parentId: ev.parentId,
-            name: ev.name,
-            role: ev.role,
-            status: ev.status,
-            turn: 0,
-            inputTokens: 0,
-            outputTokens: 0,
-            cacheReadTokens: 0,
-            toolCalls: 0,
-            findingsCount: 0,
-            startedAtMs: Date.now(),
-            logs: [{ ts: shortTime(), kind: 'status', text: `Registered ${ev.name} [${ev.role}]` }],
-          });
-        }
-        this.notify();
-        break;
-      }
-      case 'agent:status': {
-        const target = this.getOrCreateAgent(ev.agentId);
-        if (target) {
-          target.status = ev.status;
-          target.summary = ev.summary;
-          if (ev.status === 'completed' || ev.status === 'failed' || ev.status === 'stopped') {
-            target.endedAtMs = Date.now();
-          }
-          this.appendAgentLog(
-            ev.agentId,
-            ev.status === 'failed' ? 'tool_err' : 'status',
-            `status → ${ev.status}${ev.summary ? ` (${ev.summary})` : ''}`,
-          );
-        }
-        if (ev.status === 'failed') {
-          this.appendBlock('error', [`Agent ${ev.agentId} failed: ${ev.summary ?? ''}`]);
-        } else if (ev.status === 'completed') {
-          this.appendBlock('system', [`Agent ${ev.agentId} done${ev.summary ? ` (${ev.summary})` : ''}`]);
-        }
-        break;
-      }
-      case 'agent:turn': {
-        const target = this.getOrCreateAgent(ev.agentId);
-        if (target) {
-          target.turn = ev.turn;
-          target.maxTurns = ev.maxTurns;
-          target.modelRef = `${ev.providerId}/${ev.modelId}`;
-          this.appendAgentLog(
-            ev.agentId,
-            'turn',
-            `Turn ${ev.turn}/${ev.maxTurns} (${ev.providerId}/${ev.modelId})`,
-          );
-        }
-        this.notify();
-        break;
-      }
-      case 'provider:response': {
-        const stats = this.requestStatsFor(`${ev.providerId}/${ev.modelId}`);
-        stats.responses++;
-        if (ev.status === 403) stats.forbidden++;
-        if (ev.status === 429) stats.limited++;
-        stats.remainingRequests = ev.remainingRequests;
-        stats.requestLimit = ev.requestLimit;
-        this.notify();
-        break;
-      }
-      case 'agent:text': {
-        if (ev.retryAttempt) {
-          const agent = this.getOrCreateAgent(ev.agentId);
-          this.requestStatsFor(agent?.modelRef ?? 'unknown').retries++;
-        }
-        const compact = ev.text.replace(/\s+/g, ' ').trim();
-        if (compact) {
-          this.appendAgentLog(ev.agentId, 'text', compact);
-        }
-        this.notify();
-        break;
-      }
-      case 'tool:call': {
-        const target = this.getOrCreateAgent(ev.agentId);
-        if (target) {
-          target.toolCalls += 1;
-          target.lastTool = ev.toolName;
-        }
-        const detail = ev.argsSummary ? `${ev.toolName}(${ev.argsSummary})` : `${ev.toolName}()`;
-        this.appendAgentLog(ev.agentId, 'tool_call', detail);
-        this.appendBlock('tool', [`${ev.agentId} → ${detail}`]);
-        break;
-      }
-      case 'tool:result':
-        this.appendAgentLog(
-          ev.agentId,
-          ev.success ? 'tool_ok' : 'tool_err',
-          `${ev.toolName} ${ev.success ? 'OK' : 'FAIL'}${ev.summary ? `: ${ev.summary}` : ''}`,
-        );
-        if (!ev.success) {
-          this.appendBlock('tool', [`${ev.agentId} ← ${ev.toolName} FAIL: ${ev.summary ?? ''}`]);
-        } else {
-          this.notify();
-        }
-        break;
-      case 'finding:saved':
-        if (ev.agentId) {
-          const target = this.getOrCreateAgent(ev.agentId);
-          if (target) target.findingsCount += 1;
-          this.appendAgentLog(
-            ev.agentId,
-            'finding',
-            `[${ev.severity.toUpperCase()}] ${ev.findingId} ${ev.title} (${ev.state})`,
-          );
-        }
-        this.appendBlock(
-          'finding',
-          [`category=${ev.category}  state=${ev.state}`],
-          `[${ev.severity.toUpperCase()}] ${ev.findingId} ${ev.title}`,
-        );
-        this.refreshCurrentRunArtifacts();
-        break;
-      case 'usage:updated':
-        this.state.stats.inputTokens += ev.inputTokens;
-        this.state.stats.outputTokens += ev.outputTokens;
-        this.state.stats.cacheReadTokens += ev.cacheReadTokens;
-        this.state.stats.estimatedUsd = ev.totalUsd;
-        if (ev.agentId) {
-          const target = this.getOrCreateAgent(ev.agentId);
-          if (target) {
-            target.inputTokens += ev.inputTokens;
-            target.outputTokens += ev.outputTokens;
-            target.cacheReadTokens += ev.cacheReadTokens;
-            target.modelRef = `${ev.providerId}/${ev.modelId}`;
-          }
-        }
-        this.notify();
-        break;
-      case 'run:completed':
-        this.state.auditRunning = false;
-        this.state.currentStage = 'completed';
-        this.state.lastAuditExitCode = ev.exitCode;
-        this.refreshCurrentRunArtifacts();
-        this.appendBlock(
-          'assistant',
-          [
-            `Units audited: ${ev.unitsAudited}  ·  Active findings: ${ev.activeFindings}`,
-            ...Object.entries(ev.reportPaths).map(([fmt, p]) => `Report (${fmt}): ${p}`),
-          ],
-          'Audit Completed',
-        );
-        break;
-      case 'run:failed':
-        this.state.auditRunning = false;
-        this.state.currentStage = 'failed';
-        this.state.lastAuditExitCode = 1;
-        this.appendBlock('error', [`Run failed: ${ev.error}`]);
-        break;
-      default:
-        break;
-    }
   }
 
   private loadLatestRunIfPresent(): void {
@@ -708,74 +474,7 @@ export class TuiController {
     this.notify();
   }
 
-  private cycleRoleEffort(): void {
-    const role = ALL_MODEL_ROLES[this.state.selectedRoleIdx]!;
-    const cur = this.state.config.modelRoles[role]!;
-    const nextEffort = EFFORTS[(EFFORTS.indexOf(cur.effort) + 1) % EFFORTS.length]!;
-    const next = structuredClone(this.state.config);
-    next.modelRoles[role] = { ...cur, effort: nextEffort };
-    validatePolicyZoneIsolation(next);
-    this.state.config = next;
-    this.state.configDirty = true;
-    this.state.statusNotice = `${role} effort → ${nextEffort} (press [s] to save)`;
-    this.notify();
-  }
 
-  private adjustRequestSetting(direction: -1 | 1): void {
-    const next = structuredClone(this.state.config);
-    let label: string;
-    let value: string;
-    switch (this.state.selectedRequestSettingIdx) {
-      case 0:
-        next.budget.maxConcurrentAgents = Math.max(1, next.budget.maxConcurrentAgents + direction);
-        label = 'Agent 并发上限';
-        value = String(next.budget.maxConcurrentAgents);
-        break;
-      case 1:
-        next.retry.maxAttemptsPerModel = Math.max(1, next.retry.maxAttemptsPerModel + direction);
-        label = '每模型总尝试次数';
-        value = String(next.retry.maxAttemptsPerModel);
-        break;
-      case 2:
-        next.retry.backoffBaseMs = Math.max(0, next.retry.backoffBaseMs + direction * 100);
-        label = 'Retry 基础退避';
-        value = `${next.retry.backoffBaseMs}ms`;
-        break;
-      case 3:
-        next.retry.backoffMaxMs = Math.max(1, next.retry.backoffMaxMs + direction * 500);
-        label = 'Retry 最大退避';
-        value = `${next.retry.backoffMaxMs}ms`;
-        break;
-      case 4:
-        next.retry.pauseOnQuotaExhausted = !next.retry.pauseOnQuotaExhausted;
-        label = '配额耗尽时暂停';
-        value = next.retry.pauseOnQuotaExhausted ? 'ON' : 'OFF';
-        break;
-      case 5:
-        next.retry.maxWaitMs = Math.max(0, next.retry.maxWaitMs + direction * 5000);
-        label = 'Retry 最长等待';
-        value = next.retry.maxWaitMs === 0 ? '不限' : `${next.retry.maxWaitMs}ms`;
-        break;
-      case 6:
-        next.sandbox.raceBurst.maxConcurrency = Math.max(1, next.sandbox.raceBurst.maxConcurrency + direction);
-        label = 'PoC 并发发包上限';
-        value = String(next.sandbox.raceBurst.maxConcurrency);
-        break;
-      default: {
-        const index = this.state.selectedRequestSettingIdx - 7;
-        providerSettings(next)[index]!.adjust(direction);
-        ({ label, value } = providerSettings(next)[index]!);
-        updateProcessProviderLimits(resolveCoordinationRoot(this.state.configPath), next);
-        break;
-      }
-    }
-    this.state.config = next;
-    this.state.configDirty = true;
-    const effective = this.state.selectedRequestSettingIdx === 0 || this.state.selectedRequestSettingIdx === 6
-      ? '下次审计生效'
-      : '后续请求/恢复决策生效';
-    this.state.statusNotice = `${label} → ${value}；${effective}（按 s 保存）`;
-  }
 
   private saveCurrentConfig(): void {
     try {
@@ -882,6 +581,14 @@ export class TuiController {
     }
   }
 
+  cancelAudit(): boolean {
+    if (!this.activeAudit) return false;
+    this.activeAudit.abort();
+    this.state.statusNotice = 'Cancelling audit…';
+    this.notify();
+    return true;
+  }
+
   async startAudit(targetArg?: string, extraOpts?: Partial<TuiAutoAuditOptions>): Promise<void> {
     if (this.state.auditRunning) {
       this.appendBlock('system', ['An audit is already running. Click an agent or press Ctrl+G to inspect.']);
@@ -899,6 +606,8 @@ export class TuiController {
     this.state.forceDeep = extraOpts?.forceDeep ?? this.state.forceDeep;
     this.state.runsDir = extraOpts?.runsDir;
     this.state.lastAuditExitCode = undefined;
+    const controller = new AbortController();
+    this.activeAudit = controller;
     this.state.auditRunning = true;
     this.state.splitAgentView = true;
     this.state.focusedPane = 'agents';
@@ -915,6 +624,7 @@ export class TuiController {
         coordinationKey: resolveCoordinationRoot(this.state.configPath),
       });
       const res = await runAuditPipeline({
+        signal: controller.signal,
         targetPath,
         config: this.state.config,
         router,
@@ -943,6 +653,194 @@ export class TuiController {
       if (!alreadyFailed) {
         this.appendBlock('error', [`Audit error: ${err instanceof Error ? err.message : String(err)}`]);
       }
+    } finally {
+      if (this.activeAudit === controller) this.activeAudit = undefined;
+    }
+  }
+
+  private async continueSelectedAgent(args: string[]): Promise<void> {
+    if (this.state.auditRunning) {
+      const msg = '当前审计仍在运行中，请等待结束或先 /cancel 后再执行 /continue。';
+      this.state.statusNotice = msg;
+      this.appendBlock('system', [msg]);
+      this.notify();
+      return;
+    }
+    const runId = this.state.currentRunId;
+    const agentId = this.state.selectedAgentId;
+    if (!runId) {
+      const msg = '没有可续跑的 Run ID，请先完成或加载一次审计。';
+      this.state.statusNotice = msg;
+      this.appendBlock('system', [msg]);
+      this.notify();
+      return;
+    }
+
+    let checkpointTargets: string[] = [];
+    let needsResumeRun = false;
+    const runsRoot = resolve(process.cwd(), this.state.runsDir ?? this.state.config.reporting.runsDir);
+    if (!agentId || agentId === 'root') {
+      const failed = this.state.agents
+        .filter((a) => a.agentId !== 'root' && a.status === 'failed')
+        .map((a) => a.agentId);
+      const stopped = failed.length > 0
+        ? []
+        : this.state.agents
+            .filter((a) => a.agentId !== 'root' && a.status === 'stopped')
+            .map((a) => a.agentId);
+      const candidates = failed.length > 0 ? failed : stopped;
+      if (candidates.length === 0) {
+        // Fallback: resume the run directly if there are unfinished tasks in the store.
+        needsResumeRun = true;
+      } else {
+        const store = RunStore.openExisting(runsRoot, runId);
+        try {
+          checkpointTargets = candidates.filter((id) => {
+            const cp = store.loadAgentCheckpoint(id);
+            return Boolean(cp && cp.history.length > 0);
+          });
+        } finally {
+          store.close();
+        }
+        needsResumeRun = checkpointTargets.length < candidates.length;
+      }
+    } else {
+      const store = RunStore.openExisting(runsRoot, runId);
+      try {
+        const cp = store.loadAgentCheckpoint(agentId);
+        if (cp && cp.history.length > 0) {
+          checkpointTargets = [agentId];
+        } else {
+          needsResumeRun = true;
+        }
+      } finally {
+        store.close();
+      }
+    }
+
+    let extraTurns = 30;
+    let promptArgs = args;
+    if (args.length > 0 && /^\d+$/.test(args[0]!)) {
+      const parsed = Number(args[0]);
+      if (parsed > 0) {
+        extraTurns = parsed;
+        promptArgs = args.slice(1);
+      }
+    }
+    const prompt = promptArgs.join(' ').trim() || undefined;
+    const controller = new AbortController();
+    this.activeAudit = controller;
+    this.state.auditRunning = true;
+    this.state.currentStage = 'audit';
+    this.notify();
+
+    let completedCount = 0;
+    let failedCount = 0;
+    const summaryLines: string[] = [];
+
+    try {
+      const router = new ModelRouter(this.state.config, undefined, {
+        authStore: this.authStore,
+        getConfig: () => this.state.config,
+        coordinationKey: resolveCoordinationRoot(this.state.configPath),
+      });
+
+      const concurrency = Math.max(1, Math.min(this.state.config.budget.maxConcurrentAgents, checkpointTargets.length));
+      if (checkpointTargets.length > 0) {
+        let nextIdx = 0;
+        let finishedCount = 0;
+        const runWorker = async () => {
+          while (!controller.signal.aborted) {
+            const idx = nextIdx++;
+            if (idx >= checkpointTargets.length) break;
+            const targetAgentId = checkpointTargets[idx]!;
+            this.state.statusNotice =
+              checkpointTargets.length === 1
+                ? `Continuing ${targetAgentId} (+${extraTurns} turns)...`
+                : `Continuing ${finishedCount}/${checkpointTargets.length} done (${concurrency}x): ${targetAgentId}...`;
+            this.notify();
+            try {
+              const res = await continueAgent({
+                runId,
+                agentId: targetAgentId,
+                runsDir: runsRoot,
+                config: this.state.config,
+                router,
+                extraTurns,
+                prompt,
+                signal: controller.signal,
+                eventBus: this.eventBus,
+              });
+              this.state.lastAuditExitCode = res.exitCode;
+              if (res.completed) completedCount += 1;
+              else failedCount += 1;
+              summaryLines.push(
+                `${res.completed ? '✓' : '✗'} ${res.agentId}: turn ${res.previousTurn} → ${res.finalTurn} (${res.stopReason})${res.error ? ` · ${res.error}` : ''}`,
+              );
+            } catch (err) {
+              failedCount += 1;
+              const msg = err instanceof Error ? err.message : String(err);
+              summaryLines.push(`✗ ${targetAgentId}: ${msg}`);
+            } finally {
+              finishedCount += 1;
+              if (checkpointTargets.length > 1) {
+                this.state.statusNotice = `Continuing ${finishedCount}/${checkpointTargets.length} done (${concurrency}x)...`;
+                this.notify();
+              }
+            }
+          }
+        };
+        await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+      }
+
+      if (needsResumeRun && !controller.signal.aborted) {
+        this.state.statusNotice = `Resuming unfinished tasks in ${runId}...`;
+        this.notify();
+        try {
+          const resumed = await resumeAuditRun({
+            runId,
+            runsDir: runsRoot,
+            config: this.state.config,
+            router,
+            signal: controller.signal,
+            eventBus: this.eventBus,
+          });
+          this.state.lastAuditExitCode = resumed.exitCode;
+          if (resumed.meta.status === 'completed') completedCount += resumed.resumedWorkers;
+          else failedCount += 1;
+          summaryLines.push(
+            `${resumed.meta.status === 'completed' ? '✓' : '✗'} resume ${runId}: ${resumed.meta.status} (resumed ${resumed.resumedWorkers}, skipped ${resumed.skippedAgents}, findings ${resumed.findings.length})`,
+          );
+        } catch (err) {
+          failedCount += 1;
+          const msg = err instanceof Error ? err.message : String(err);
+          summaryLines.push(`✗ resume ${runId}: ${msg}`);
+        }
+      }
+
+      this.state.auditRunning = false;
+      this.state.currentStage = failedCount === 0 && !controller.signal.aborted ? 'completed' : 'failed';
+      this.refreshCurrentRunArtifacts();
+      const totalLabel = checkpointTargets.length + (needsResumeRun ? 1 : 0);
+      this.appendBlock(
+        failedCount === 0 && !controller.signal.aborted ? 'assistant' : 'error',
+        summaryLines,
+        totalLabel === 1 ? 'Continue Result' : `Continue Summary (${completedCount} completed)`,
+      );
+      this.state.statusNotice =
+        summaryLines.length === 1
+          ? summaryLines[0] ?? 'Continue finished.'
+          : `Continue finished (${completedCount} completed${failedCount > 0 ? `, ${failedCount} failed` : ''}).`;
+    } catch (err) {
+      this.state.auditRunning = false;
+      this.state.currentStage = 'failed';
+      this.state.lastAuditExitCode = 1;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.appendBlock('error', [`Continue failed: ${msg}`]);
+      this.state.statusNotice = `Continue failed: ${msg}`;
+    } finally {
+      if (this.activeAudit === controller) this.activeAudit = undefined;
+      this.notify();
     }
   }
 
@@ -966,300 +864,15 @@ export class TuiController {
   }
 
   async openLoginOverlay(providerId?: string): Promise<void> {
-    this.refreshAuthStatus();
-    if (providerId) {
-      const idx = Object.keys(this.state.authStatusMap).indexOf(providerId);
-      const def = getLoginProviderDef(providerId);
-      if (idx >= 0) {
-        this.state.loginWizard = {
-          step: 'select_provider',
-          selectedProviderIdx: idx,
-          providerId,
-          selectedEndpointIdx: 0,
-          baseUrl: def?.defaultBaseUrl ?? '',
-          protocol: def?.defaultProtocol ?? 'openai',
-          input: '',
-        };
-        this.state.overlay = 'login';
-        if (def) await this.advanceLoginFromProvider(def);
-        this.notify();
-        return;
-      }
-      this.appendBlock('error', [
-        `Unknown login provider "${providerId}". Available: ${BUILTIN_LOGIN_PROVIDERS.map((p) => p.id).join(', ')}`,
-      ]);
-      this.notify();
-      return;
-    }
-
-    this.state.loginWizard = {
-      step: 'select_provider',
-      selectedProviderIdx: 0,
-      selectedEndpointIdx: 0,
-      baseUrl: '',
-      protocol: 'openai',
-      input: '',
-    };
-    this.state.overlay = 'login';
-    this.notify();
-  }
-
-  private async advanceLoginFromProvider(def: LoginProviderDef): Promise<void> {
-    const wiz = this.state.loginWizard;
-    wiz.providerId = def.id;
-    wiz.selectedEndpointIdx = 0;
-    wiz.input = '';
-    wiz.message = undefined;
-
-    if (def.category === 'subscription_cli') {
-      const cmd = def.cliCommand ?? def.id;
-      const found = Bun.which(cmd);
-      if (!found) {
-        wiz.message = `CLI "${cmd}" not found in PATH.${def.authUrl ? ` Docs: ${def.authUrl}` : ''}`;
-        return;
-      }
-      const store = this.authStore ?? getDefaultAuthStore();
-      store.saveCredential({
-        providerId: def.id,
-        type: 'cli_harness',
-        accountLabel: 'default',
-        accessToken: '',
-        metadata: { cliPath: found },
-      });
-      this.state.config = registerLoggedInProviderInConfig(this.state.config, def);
-      this.state.configDirty = true;
-      this.refreshAuthStatus();
-      this.state.statusNotice = `Linked ${def.id} CLI (${found}). Press [s] to save config.`;
-      this.appendBlock('system', [`Logged in via BYOS CLI: ${def.id} (${found})`]);
-      this.state.overlay = 'models';
-      this.state.modelHubTab = 'providers';
-      return;
-    }
-
-    if (def.endpoints && def.endpoints.length > 1) {
-      wiz.step = 'select_endpoint';
-      wiz.baseUrl = def.endpoints[0]!.baseUrl;
-      wiz.protocol = def.endpoints[0]!.protocol;
-      return;
-    }
-
-    wiz.step = 'input_key';
-    wiz.baseUrl = def.defaultBaseUrl ?? '';
-    wiz.protocol = def.defaultProtocol ?? 'openai';
-  }
-
-  private async validateAndSaveLogin(def: LoginProviderDef, apiKey: string): Promise<void> {
-    const wiz = this.state.loginWizard;
-    const baseUrl = wiz.baseUrl.trim();
-    const protocol = wiz.protocol;
-
-    wiz.step = 'validating';
-    wiz.input = '';
-    wiz.message = `Validating ${baseUrl} (${protocol})...`;
-    this.notify();
-
-    const validation = await validateApiKeyEndpoint({
-      baseUrl,
-      protocol,
-      apiKey,
-      fetchImpl: this.fetchImpl,
-    });
-
-    if (this.state.loginWizard !== wiz || this.state.overlay !== 'login' || wiz.step !== 'validating') return;
-    if (!validation.ok) {
-      wiz.step = 'input_key';
-      wiz.message = `Validation failed: ${validation.detail}`;
-      this.notify();
-      return;
-    }
-
-    const store = this.authStore ?? getDefaultAuthStore();
-    try {
-      const updated = registerLoggedInProviderInConfig(this.state.config, def, {
-        baseUrl,
-        protocol,
-      });
-      store.saveCredential({
-        providerId: def.id,
-        type: 'api_key',
-        accountLabel: 'default',
-        accessToken: apiKey,
-        baseUrl,
-        metadata: { protocol, modelsCount: validation.modelsCount },
-      });
-      this.state.configDirty ||= JSON.stringify(updated.providers) !== JSON.stringify(this.state.config.providers);
-      this.state.config = updated;
-    } catch (err) {
-      wiz.step = 'input_key';
-      wiz.message = err instanceof Error ? err.message : String(err);
-      this.notify();
-      return;
-    }
-
-    this.refreshAuthStatus();
-    const masked = maskSecret(apiKey);
-    const saveHint = this.state.configDirty ? ' (press [s] to save config)' : '';
-    this.state.statusNotice = `Logged in "${def.id}" (${masked}) · ${validation.modelsCount} models${saveHint}`;
-    this.appendBlock(
-      'assistant',
-      [
-        `Credential stored in ${store.dbPath} (0600) — no secrets written to config.yml`,
-        `Key: ${masked}  ·  ${validation.detail}`,
-      ],
-      `Logged in: ${def.id}`,
-    );
-    this.state.overlay = 'models';
-    this.state.modelHubTab = 'providers';
-    this.state.loginWizard.input = '';
-    this.state.loginWizard.message = undefined;
-    await this.refreshModelCatalog(def.id);
+    await this.loginOverlay.openLoginOverlay(providerId);
   }
 
   private openLogoutOverlay(): void {
-    const store = this.authStore ?? getDefaultAuthStore();
-    this.state.logoutAccounts = store.listCredentials().map(({ providerId, accountLabel }) => ({
-      providerId,
-      accountLabel,
-    }));
-    if (!this.state.logoutAccounts.length) {
-      this.appendBlock('system', ['没有可退出的本地账号。环境变量提供的密钥需在终端中取消设置。']);
-      return;
-    }
-    this.state.logoutIndex = 0;
-    this.state.overlay = 'logout';
-    this.notify();
+    this.loginOverlay.openLogoutOverlay();
   }
 
   private logoutProvider(providerId: string, accountLabel?: string): void {
-    const store = this.authStore ?? getDefaultAuthStore();
-    const removed = store.deleteCredential(providerId, accountLabel);
-    this.refreshAuthStatus();
-    const label = accountLabel ? `${providerId} / ${accountLabel}` : providerId;
-    const msg =
-      removed > 0
-        ? `Logged out "${label}" (removed ${removed} stored credential(s)).`
-        : `No stored credential found for "${label}".`;
-    this.state.statusNotice = msg;
-    this.appendBlock('system', [msg]);
-    this.notify();
-  }
-
-  private async handleLoginOverlayKey(key: KeypressEvent): Promise<void> {
-    const wiz = this.state.loginWizard;
-    if (wiz.step === 'validating') {
-      if (key.name === 'escape') {
-        this.state.loginWizard = { ...wiz, step: 'input_key', message: 'Validation dismissed.' };
-        this.notify();
-      }
-      return;
-    }
-
-    if (wiz.step === 'select_provider') {
-      const providerIds = Object.keys(this.state.authStatusMap);
-      const def = getLoginProviderDef(providerIds[wiz.selectedProviderIdx] ?? '');
-      if (key.name === 'escape') {
-        this.state.overlay = null;
-      } else if (key.name === 'up') {
-        wiz.selectedProviderIdx =
-          (wiz.selectedProviderIdx - 1 + providerIds.length) % providerIds.length;
-        wiz.message = undefined;
-      } else if (key.name === 'down') {
-        wiz.selectedProviderIdx = (wiz.selectedProviderIdx + 1) % providerIds.length;
-        wiz.message = undefined;
-      } else if (key.char === 'x' && def) {
-        this.logoutProvider(def.id);
-        return;
-      } else if (key.name === 'enter' && def) {
-        await this.advanceLoginFromProvider(def);
-      }
-      this.notify();
-      return;
-    }
-
-    const def = wiz.providerId ? getLoginProviderDef(wiz.providerId) : undefined;
-    if (!def) {
-      wiz.step = 'select_provider';
-      this.notify();
-      return;
-    }
-
-    if (wiz.step === 'select_endpoint') {
-      const eps = def.endpoints ?? [];
-      if (key.name === 'escape') {
-        wiz.step = 'select_provider';
-        wiz.message = undefined;
-      } else if (key.name === 'up' && eps.length > 0) {
-        wiz.selectedEndpointIdx = (wiz.selectedEndpointIdx - 1 + eps.length) % eps.length;
-      } else if (key.name === 'down' && eps.length > 0) {
-        wiz.selectedEndpointIdx = (wiz.selectedEndpointIdx + 1) % eps.length;
-      } else if (key.name === 'enter' && eps.length > 0) {
-        const ep = eps[wiz.selectedEndpointIdx]!;
-        wiz.protocol = ep.protocol;
-        wiz.message = undefined;
-        if (ep.baseUrl) {
-          wiz.baseUrl = ep.baseUrl;
-          wiz.step = 'input_key';
-          wiz.input = '';
-        } else {
-          wiz.step = 'input_custom_url';
-          wiz.input = def.defaultBaseUrl ?? 'https://';
-        }
-      }
-      this.notify();
-      return;
-    }
-
-    if (wiz.step === 'input_custom_url') {
-      if (key.name === 'escape') {
-        wiz.step = def.endpoints && def.endpoints.length > 1 ? 'select_endpoint' : 'select_provider';
-        wiz.input = '';
-        wiz.message = undefined;
-      } else if (key.name === 'backspace') {
-        wiz.input = wiz.input.slice(0, -1);
-      } else if (key.name === 'enter') {
-        const url = wiz.input.trim();
-        if (!url) {
-          wiz.message = 'Base URL is required.';
-        } else {
-          wiz.baseUrl = url;
-          wiz.input = '';
-          wiz.message = undefined;
-          wiz.step = 'input_key';
-        }
-      } else if (key.name === 'char' && key.char) {
-        wiz.input += key.char;
-      }
-      this.notify();
-      return;
-    }
-
-    // input_key
-    if (key.name === 'escape') {
-      wiz.step = def.endpoints && def.endpoints.length > 1 ? 'select_endpoint' : 'select_provider';
-      wiz.input = '';
-      wiz.message = undefined;
-      this.notify();
-      return;
-    }
-    if (key.name === 'backspace') {
-      wiz.input = wiz.input.slice(0, -1);
-      this.notify();
-      return;
-    }
-    if (key.name === 'enter') {
-      const apiKey = wiz.input.trim();
-      if (def.requireApiKey && !apiKey) {
-        wiz.message = 'API key is required for this provider.';
-        this.notify();
-        return;
-      }
-      await this.validateAndSaveLogin(def, apiKey);
-      return;
-    }
-    if (key.name === 'char' && key.char) {
-      wiz.input += key.char;
-      this.notify();
-    }
+    this.loginOverlay.logoutProvider(providerId, accountLabel);
   }
 
   private pauseView(): void {
@@ -1287,7 +900,49 @@ export class TuiController {
     this.state.sessionOffset = 0;
     try {
       if (entry.kind === 'run') {
-        this.state.sessionLines = sessionTimeline(entry);
+        if (this.state.auditRunning || this.state.benchRunning) {
+          this.state.sessionLines = sessionTimeline(entry);
+          return;
+        }
+        const runsRoot = dirname(entry.dir);
+        this.state.currentRunId = entry.id;
+        this.state.runsDir = runsRoot;
+        this.state.splitAgentView = true;
+        this.state.selectedAgentId = 'root';
+        this.state.focusedPane = 'composer';
+        this.state.pausedView = undefined;
+        this.state.overlay = null;
+        let runStatus = 'failed';
+        if (existsSync(join(entry.dir, 'state', 'sessions.db'))) {
+          const store = RunStore.openExisting(runsRoot, entry.id);
+          try {
+            runStatus = store.getRunMetadata(entry.id)?.status ?? runStatus;
+            const snap = store.loadAgentGraphSnapshot();
+            this.state.agents = (snap?.agents ?? []).map((a) => ({
+              agentId: a.agentId,
+              parentId: a.parentId ?? null,
+              name: a.name,
+              role: a.role as TuiState['agents'][number]['role'],
+              status: a.status as TuiState['agents'][number]['status'],
+              summary: a.summary,
+              turn: store.loadAgentCheckpoint(a.agentId)?.turn ?? 0,
+              inputTokens: 0,
+              outputTokens: 0,
+              cacheReadTokens: 0,
+              toolCalls: 0,
+              findingsCount: 0,
+              startedAtMs: Date.now(),
+              logs: [],
+            }));
+          } finally {
+            store.close();
+          }
+        }
+        this.state.currentStage = runStatus;
+        this.refreshCurrentRunArtifacts();
+        const notice = `已恢复会话 ${entry.id} (${runStatus})，输入 /continue 可继续执行未完成任务。`;
+        this.state.statusNotice = notice;
+        this.appendBlock('system', [notice]);
         return;
       }
       if (entry.id === this.state.pausedView?.id) {
@@ -1334,6 +989,10 @@ export class TuiController {
   async executeCommand(raw: string): Promise<void> {
     const input = raw.trim();
     if (!input) return;
+    if (input === '/cancel') {
+      if (!this.cancelAudit()) this.appendBlock('system', ['No active audit.']);
+      return;
+    }
     if (input === '/pause') return this.pauseView();
     if (input === '/resume' && this.state.pausedView) return this.returnToLiveView();
     if (/^\/(resume|sessions)(?:\s|$)/.test(input)) {
@@ -1362,7 +1021,7 @@ export class TuiController {
       case 'quit':
       case 'exit':
       case 'q':
-        this.state.shouldQuit = true;
+        if (!this.cancelAudit()) this.state.shouldQuit = true;
         break;
       case 'clear':
         this.state.transcript = [];
@@ -1377,8 +1036,10 @@ export class TuiController {
             '/logout [provider]                      选择账号退出，指定 Provider 时退出其全部账号',
             '/models (Ctrl+P)                        打开 Model Hub',
             '/requests                               查看统计并调整 Provider 限流、重试与恢复策略',
+            '/cancel                                 取消当前审计并保留已记录的结果',
             '/pause (Ctrl+Z)                         保存并暂停会话视图，后台任务继续',
             '/resume [ID]                            恢复会话视图或选择历史记录',
+            '/continue [turns] [提示]                从断点续跑选中的失败子 Agent（默认 +30 轮）',
             '/sessions [搜索词]                      浏览已保存的会话与运行日志',
             '/findings (Ctrl+O)                      打开缺陷与前置条件确认',
             '/bench [run] (Ctrl+B)                   查看或运行 golden-appsec 基线',
@@ -1394,6 +1055,9 @@ export class TuiController {
         break;
       case 'login':
         await this.openLoginOverlay(args[0]);
+        break;
+      case 'continue':
+        await this.continueSelectedAgent(args);
         break;
       case 'logout':
         if (!args[0]) {
@@ -1540,377 +1204,7 @@ export class TuiController {
     this.notify();
   }
 
-  private async handleProviderEditorKey(key: KeypressEvent): Promise<void> {
-    const ed = this.state.providerEditor!;
-    if (key.name === 'escape') {
-      this.state.providerEditor = null;
-      this.notify();
-      return;
-    }
-    if (key.name === 'backspace') {
-      ed.input = ed.input.slice(0, -1);
-      this.notify();
-      return;
-    }
-    if (key.name === 'enter') {
-      const val = ed.input.trim();
-      if (ed.mode === 'add') {
-        if (ed.field === 'id') {
-          if (!val || this.state.config.providers[val]) {
-            this.state.statusNotice = 'Invalid or duplicate provider ID.';
-            this.notify();
-            return;
-          }
-          ed.providerId = val;
-          ed.field = 'runtime';
-          ed.input = 'openai_compat';
-          this.notify();
-          return;
-        }
-        if (ed.field === 'runtime') {
-          const rt = val || 'openai_compat';
-          if (
-            rt !== 'openai_compat' &&
-            rt !== 'direct_api_openai' &&
-            rt !== 'direct_api_anthropic'
-          ) {
-            this.state.statusNotice =
-              'runtime must be openai_compat | direct_api_openai | direct_api_anthropic';
-            this.notify();
-            return;
-          }
-          ed.runtimeChoice = rt;
-          ed.field = 'zone';
-          ed.input = rt === 'openai_compat' ? 'sandbox_verifier' : 'defensive_frontier';
-          this.notify();
-          return;
-        }
-        if (ed.field === 'zone') {
-          const zp = PolicyZoneNameSchema.safeParse(val);
-          if (!zp.success) {
-            this.state.statusNotice = 'zone must be sandbox_verifier | fast_utility | defensive_frontier';
-            this.notify();
-            return;
-          }
-          ed.zone = zp.data;
-          ed.field = 'baseUrl';
-          ed.input =
-            ed.runtimeChoice === 'direct_api_anthropic'
-              ? 'https://api.anthropic.com'
-              : ed.runtimeChoice === 'direct_api_openai'
-                ? 'https://api.openai.com/v1'
-                : ed.baseUrl;
-          this.notify();
-          return;
-        }
-        if (ed.field === 'baseUrl') {
-          ed.baseUrl = val || 'http://127.0.0.1:8000/v1';
-          ed.field = 'apiKeyEnv';
-          ed.input =
-            ed.runtimeChoice === 'direct_api_anthropic'
-              ? 'ANTHROPIC_API_KEY'
-              : ed.runtimeChoice === 'direct_api_openai'
-                ? 'OPENAI_API_KEY'
-                : ed.apiKeyEnv;
-          this.notify();
-          return;
-        }
-        ed.apiKeyEnv = val;
-        const next = structuredClone(this.state.config);
-        next.providers[ed.providerId] =
-          ed.runtimeChoice === 'direct_api_anthropic'
-            ? {
-                runtime: 'direct_api',
-                adapter: 'anthropic',
-                baseUrl: ed.baseUrl,
-                apiKeyEnv: ed.apiKeyEnv || undefined,
-                policyZone: ed.zone,
-                billing: 'metered_usd',
-                promptCaching: true,
-              }
-            : ed.runtimeChoice === 'direct_api_openai'
-              ? {
-                  runtime: 'direct_api',
-                  adapter: 'openai',
-                  baseUrl: ed.baseUrl,
-                  apiKeyEnv: ed.apiKeyEnv || undefined,
-                  policyZone: ed.zone,
-                  billing: 'metered_usd',
-                  promptCaching: true,
-                }
-              : {
-                  runtime: 'openai_compat',
-                  baseUrl: ed.baseUrl,
-                  apiKeyEnv: ed.apiKeyEnv || undefined,
-                  policyZone: ed.zone,
-                  billing: 'self_hosted',
-                };
-        try {
-          validatePolicyZoneIsolation(next);
-          this.state.config = next;
-          this.state.configDirty = true;
-          this.state.statusNotice = `Added provider "${ed.providerId}" (press [s] to save)`;
-          void this.refreshModelCatalog(ed.providerId);
-        } catch (err) {
-          this.state.statusNotice = err instanceof Error ? err.message : String(err);
-        }
-        this.state.providerEditor = null;
-        this.notify();
-        return;
-      }
 
-      // Edit existing provider
-      const next = structuredClone(this.state.config);
-      const target = next.providers[ed.providerId]!;
-      if (ed.field === 'baseUrl') target.baseUrl = val || undefined;
-      else if (ed.field === 'apiKeyEnv') target.apiKeyEnv = val || undefined;
-      else if (ed.field === 'command') target.command = val || undefined;
-      try {
-        validatePolicyZoneIsolation(next);
-        this.state.config = next;
-        this.state.configDirty = true;
-        this.state.statusNotice = `Updated ${ed.providerId}.${ed.field} (press [s] to save)`;
-        void this.refreshModelCatalog(ed.providerId);
-      } catch (err) {
-        this.state.statusNotice = err instanceof Error ? err.message : String(err);
-      }
-      this.state.providerEditor = null;
-      this.notify();
-      return;
-    }
-
-    if (key.name === 'char' && key.char) {
-      ed.input += key.char;
-      this.notify();
-    }
-  }
-
-  private async handleModelHubKey(key: KeypressEvent): Promise<void> {
-    if (this.state.providerEditor) {
-      await this.handleProviderEditorKey(key);
-      return;
-    }
-
-    if (this.state.modelPickerOpen) {
-      const cands = getFilteredModelCandidates(this.state);
-      if (key.name === 'escape') {
-        this.state.modelPickerOpen = false;
-        this.state.modelSearchQuery = '';
-      } else if (key.name === 'up' && cands.length > 0) {
-        this.state.modelPickerIdx = (this.state.modelPickerIdx - 1 + cands.length) % cands.length;
-      } else if (key.name === 'down' && cands.length > 0) {
-        this.state.modelPickerIdx = (this.state.modelPickerIdx + 1) % cands.length;
-      } else if (key.name === 'pageup' && cands.length > 0) {
-        this.state.modelPickerIdx = Math.max(0, this.state.modelPickerIdx - 5);
-      } else if (key.name === 'pagedown' && cands.length > 0) {
-        this.state.modelPickerIdx = Math.min(cands.length - 1, this.state.modelPickerIdx + 5);
-      } else if (key.name === 'backspace') {
-        this.state.modelSearchQuery = this.state.modelSearchQuery.slice(0, -1);
-        this.state.modelPickerIdx = 0;
-      } else if (key.name === 'enter') {
-        const picked = cands[this.state.modelPickerIdx]?.ref ?? this.state.modelSearchQuery.trim();
-        if (picked) {
-          const role = ALL_MODEL_ROLES[this.state.selectedRoleIdx]!;
-          const prev = this.state.config.modelRoles[role]!;
-          const next = structuredClone(this.state.config);
-          let assignedRef = picked;
-          let verifierAdvisory: string | undefined;
-          const slash = picked.indexOf('/');
-          if (slash > 0 && slash < picked.length - 1) {
-            const pid = picked.slice(0, slash);
-            const mid = picked.slice(slash + 1);
-            const provider = next.providers[pid];
-            if (provider && provider.policyZone !== prev.policyZone) {
-              const suffix =
-                prev.policyZone === 'fast_utility'
-                  ? '_fast'
-                  : prev.policyZone === 'sandbox_verifier'
-                    ? '_sandbox'
-                    : '_frontier';
-              const aliasId = pid.endsWith(suffix) ? pid : `${pid}${suffix}`;
-              if (!next.providers[aliasId]) {
-                next.providers[aliasId] = { ...provider, policyZone: prev.policyZone };
-              }
-              assignedRef = `${aliasId}/${mid}`;
-            }
-            const finalPid = assignedRef.slice(0, assignedRef.indexOf('/'));
-            const finalProvider = next.providers[finalPid];
-            if (role === 'poc_verifier' && finalProvider && finalProvider.billing !== 'self_hosted') {
-              verifierAdvisory =
-                `poc_verifier → ${assignedRef}（提示: 建议使用自部署或无审查模型以保证验证质量；按 [s] 保存）`;
-            }
-          }
-          next.modelRoles[role] = { ...prev, primary: assignedRef };
-          try {
-            validatePolicyZoneIsolation(next);
-            this.state.config = next;
-            this.state.configDirty = true;
-            this.refreshAuthStatus();
-            this.state.statusNotice =
-              verifierAdvisory ?? `${role} → ${assignedRef} (press [s] to save)`;
-            this.state.modelPickerOpen = false;
-            this.state.modelSearchQuery = '';
-          } catch (err) {
-            this.state.statusNotice = `PolicyZone violation: ${err instanceof Error ? err.message : String(err)}`;
-          }
-        }
-      } else if (key.name === 'char' && key.char) {
-        this.state.modelSearchQuery += key.char;
-        this.state.modelPickerIdx = 0;
-      }
-      this.notify();
-      return;
-    }
-
-    if (key.name === 'escape') {
-      this.state.overlay = null;
-      this.notify();
-      return;
-    }
-    if (key.name === 'tab' || (key.name === 'right' && this.state.modelHubTab !== 'requests')) {
-      const idx = (MODEL_HUB_TABS.indexOf(this.state.modelHubTab) + 1) % MODEL_HUB_TABS.length;
-      this.state.modelHubTab = MODEL_HUB_TABS[idx]!;
-      this.notify();
-      return;
-    }
-    if (key.name === 'left' && this.state.modelHubTab !== 'requests') {
-      const idx =
-        (MODEL_HUB_TABS.indexOf(this.state.modelHubTab) - 1 + MODEL_HUB_TABS.length) %
-        MODEL_HUB_TABS.length;
-      this.state.modelHubTab = MODEL_HUB_TABS[idx]!;
-      this.notify();
-      return;
-    }
-    if (this.state.modelHubTab === 'requests') {
-      if (key.name === 'up' || key.name === 'down') {
-        const delta = key.name === 'up' ? -1 : 1;
-        const count = 7 + providerSettings(this.state.config).length;
-        this.state.selectedRequestSettingIdx = (this.state.selectedRequestSettingIdx + delta + count) % count;
-      } else if (key.name === 'left' || key.name === 'right') {
-        this.adjustRequestSetting(key.name === 'left' ? -1 : 1);
-      } else if (key.name === 'pageup' || key.name === 'pagedown') {
-        const delta = key.name === 'pageup' ? -5 : 5;
-        this.state.requestOffset = Math.max(
-          0,
-          Math.min(Math.max(0, this.state.requestStats.size - 1), this.state.requestOffset + delta),
-        );
-      } else if (key.char === 's') {
-        this.saveCurrentConfig();
-        return;
-      }
-      this.notify();
-      return;
-    }
-    if (key.char === 's') {
-      this.saveCurrentConfig();
-      return;
-    }
-    if (key.char === 'r') {
-      await this.refreshModelCatalog();
-      return;
-    }
-    if (key.char === 't') {
-      await this.runLiveRouterTest();
-      return;
-    }
-
-    if (this.state.modelHubTab === 'roles') {
-      if (key.name === 'up') {
-        this.state.selectedRoleIdx =
-          (this.state.selectedRoleIdx - 1 + ALL_MODEL_ROLES.length) % ALL_MODEL_ROLES.length;
-      } else if (key.name === 'down') {
-        this.state.selectedRoleIdx = (this.state.selectedRoleIdx + 1) % ALL_MODEL_ROLES.length;
-      } else if (key.name === 'enter') {
-        this.state.modelPickerOpen = true;
-        this.state.modelSearchQuery = '';
-        this.state.modelPickerIdx = 0;
-      } else if (key.char === 'e') {
-        this.cycleRoleEffort();
-        return;
-      }
-    } else if (this.state.modelHubTab === 'providers') {
-      const ids = Object.keys(this.state.config.providers);
-      if (key.name === 'up' && ids.length > 0) {
-        this.state.selectedProviderIdx =
-          (this.state.selectedProviderIdx - 1 + ids.length) % ids.length;
-      } else if (key.name === 'down' && ids.length > 0) {
-        this.state.selectedProviderIdx = (this.state.selectedProviderIdx + 1) % ids.length;
-      } else if (key.char === 'l') {
-        const pid = ids[this.state.selectedProviderIdx];
-        const idx = pid ? BUILTIN_LOGIN_PROVIDERS.findIndex((p) => p.id === pid) : -1;
-        if (pid && idx < 0) {
-          await this.openLoginOverlay(pid);
-          return;
-        }
-        this.refreshAuthStatus();
-        this.state.loginWizard = {
-          step: 'select_provider',
-          selectedProviderIdx: idx >= 0 ? idx : 0,
-          selectedEndpointIdx: 0,
-          baseUrl: '',
-          protocol: 'openai',
-          input: '',
-        };
-        this.state.overlay = 'login';
-      } else if (key.char === 'x' && ids.length > 0) {
-        const pid = ids[this.state.selectedProviderIdx]!;
-        this.logoutProvider(pid);
-        return;
-      } else if (key.char === 'a') {
-        this.state.providerEditor = {
-          mode: 'add',
-          providerId: '',
-          field: 'id',
-          runtimeChoice: 'openai_compat',
-          zone: 'sandbox_verifier',
-          baseUrl: 'http://127.0.0.1:8000/v1',
-          apiKeyEnv: 'LOCAL_VLLM_API_KEY',
-          command: '',
-          input: '',
-        };
-      } else if (key.name === 'enter' && ids.length > 0) {
-        const pid = ids[this.state.selectedProviderIdx]!;
-        const p = this.state.config.providers[pid]!;
-        const field =
-          p.runtime === 'openai_compat'
-            ? 'baseUrl'
-            : p.runtime === 'direct_api'
-              ? 'apiKeyEnv'
-              : 'command';
-        const curVal =
-          field === 'baseUrl' ? p.baseUrl ?? '' : field === 'apiKeyEnv' ? p.apiKeyEnv ?? '' : p.command ?? '';
-        this.state.providerEditor = {
-          mode: 'edit',
-          providerId: pid,
-          field,
-          runtimeChoice:
-            p.runtime === 'openai_compat'
-              ? 'openai_compat'
-              : p.adapter === 'anthropic'
-                ? 'direct_api_anthropic'
-                : 'direct_api_openai',
-          zone: p.policyZone,
-          baseUrl: p.baseUrl ?? '',
-          apiKeyEnv: p.apiKeyEnv ?? '',
-          command: p.command ?? '',
-          input: curVal,
-        };
-      }
-    } else if (this.state.modelHubTab === 'presets') {
-      const names = Object.keys(CONFIG_PROFILES) as ConfigProfileName[];
-      if (key.name === 'up') {
-        this.state.presetPickerIdx = (this.state.presetPickerIdx - 1 + names.length) % names.length;
-      } else if (key.name === 'down') {
-        this.state.presetPickerIdx = (this.state.presetPickerIdx + 1) % names.length;
-      } else if (key.name === 'enter') {
-        const picked = names[this.state.presetPickerIdx]!;
-        this.state.config = applyConfigProfile(this.state.config, picked);
-        this.state.configDirty = true;
-        this.state.statusNotice = `Applied preset "${picked}" (press [s] to save)`;
-      }
-    }
-    this.notify();
-  }
 
   private handleSessionKey(key: KeypressEvent): void {
     const state = this.state;
@@ -1968,7 +1262,7 @@ export class TuiController {
     }
     // Global exit shortcuts (OMP behavior: Ctrl+C clears composer first)
     if (key.name === 'ctrl-d') {
-      this.state.shouldQuit = true;
+      if (!this.cancelAudit()) this.state.shouldQuit = true;
       this.notify();
       return;
     }
@@ -1980,7 +1274,7 @@ export class TuiController {
       } else if (this.state.composerText.length > 0) {
         this.state.composerText = '';
         this.state.autocompleteIdx = 0;
-      } else {
+      } else if (!this.cancelAudit()) {
         this.state.shouldQuit = true;
       }
       this.notify();
@@ -2035,35 +1329,25 @@ export class TuiController {
       return;
     }
     if (this.state.overlay === 'models') {
-      await this.handleModelHubKey(key);
+      await this.modelHub.handleModelHubKey(key);
       return;
     }
     if (this.state.overlay === 'login') {
-      await this.handleLoginOverlayKey(key);
+      await this.loginOverlay.handleLoginOverlayKey(key);
       return;
     }
     if (this.state.overlay === 'logout') {
-      const { logoutAccounts, logoutIndex } = this.state;
-      if (key.name === 'escape') {
-        this.state.overlay = null;
-      } else if (key.name === 'up' || key.name === 'down') {
-        const delta = key.name === 'up' ? -1 : 1;
-        this.state.logoutIndex = (logoutIndex + delta + logoutAccounts.length) % logoutAccounts.length;
-      } else if (key.name === 'enter') {
-        const account = logoutAccounts[logoutIndex]!;
-        this.state.overlay = null;
-        this.logoutProvider(account.providerId, account.accountLabel);
-        return;
-      }
-      this.notify();
+      this.loginOverlay.handleLogoutKey(key);
       return;
     }
     if (this.state.overlay === 'findings') {
       if (key.name === 'escape') this.state.overlay = null;
       else if (key.name === 'pageup' || key.name === 'pagedown') {
-        const page = findingPageSize(this.state, Math.max(10, this.state.viewportRows - 4));
-        const last = Math.max(0, findingDetailLines(this.state, Math.min(this.state.viewportCols - 4, 108)).length - page);
-        this.state.findingScroll = Math.max(0, Math.min(last, this.state.findingScroll + (key.name === 'pageup' ? -page : page)));
+        const { viewportCols, viewportRows } = this.state;
+        const { page, detailWidth } = findingLayout(this.state, viewportCols, viewportRows - 4);
+        const last = Math.max(0, findingDetailLines(this.state, detailWidth, page).length - page);
+        const top = Math.min(last, this.state.findingScroll);
+        this.state.findingScroll = Math.max(0, Math.min(last, top + (key.name === 'pageup' ? -page : page)));
       } else if (key.name === 'tab' && this.state.preconditions.length) {
         this.state.selectedPreconditionIdx = (this.state.selectedPreconditionIdx + 1) % this.state.preconditions.length;
       } else if ((key.name === 'up' || key.name === 'down') && this.state.findings.length) {
@@ -2334,6 +1618,7 @@ export class TuiController {
   }
 
   dispose(): void {
+    this.activeAudit?.abort();
     this.unsubscribeBus();
   }
 }

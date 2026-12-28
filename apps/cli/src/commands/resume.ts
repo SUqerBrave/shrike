@@ -1,21 +1,28 @@
 import { findLatestRunId, resumeAuditRun } from '@shrike/core';
 import { ModelRouter, loadConfig, resolveCoordinationRoot } from '@shrike/router';
 
-function getFlagValue(args: string[], flag: string): string | undefined {
-  const idx = args.indexOf(flag);
-  if (idx >= 0 && idx + 1 < args.length) return args[idx + 1];
-  return undefined;
-}
+import { parseArgs } from 'node:util';
+import { RunMetadataSchema } from '@shrike/schema';
 
 export async function runResumeCommand(args: string[]): Promise<number> {
-  const configPath = getFlagValue(args, '--config');
-  const explicitRunId = args.find((a) => !a.startsWith('-'));
-  const verifyMode = getFlagValue(args, '--verify') as 'auto' | 'dynamic' | 'static-only' | undefined;
-  const enablePatch = args.includes('--patch');
-
   try {
+    const { values, positionals } = parseArgs({
+      args, allowPositionals: true,
+      options: {
+        config: { type: 'string' }, 'runs-dir': { type: 'string' }, 'max-budget': { type: 'string' },
+        verify: { type: 'string' }, patch: { type: 'boolean' },
+      },
+    });
+    const maxBudgetUsd = values['max-budget'] === undefined ? undefined : Number(values['max-budget']);
+    if (maxBudgetUsd !== undefined && (!Number.isFinite(maxBudgetUsd) || maxBudgetUsd <= 0)) {
+      throw new Error('--max-budget must be a positive finite number');
+    }
+    const configPath = values.config;
+    const explicitRunId = positionals[0];
+    const verifyMode = RunMetadataSchema.shape.verifyMode.optional().parse(values.verify);
+    const enablePatch = values.patch;
     const { config, path: resolvedConfigPath } = loadConfig(configPath);
-    const runsDir = getFlagValue(args, '--runs-dir') ?? config.reporting.runsDir;
+    const runsDir = values['runs-dir'] ?? config.reporting.runsDir;
     const runId = explicitRunId ?? findLatestRunId(runsDir);
     if (!runId) {
       console.error(`No resumable run found under "${runsDir}".`);
@@ -32,9 +39,10 @@ export async function runResumeCommand(args: string[]): Promise<number> {
       router,
       verifyMode,
       enablePatch,
+      maxBudgetUsd,
     });
 
-    console.log(`Resumed and completed run: ${res.runId}`);
+    console.log(`Resumed run (${res.meta.status}): ${res.runId}`);
     console.log(`  Run dir:        ${res.runDir}`);
     console.log(`  Skipped agents: ${res.skippedAgents}`);
     console.log(`  Findings:       ${res.findings.length}`);
@@ -42,7 +50,7 @@ export async function runResumeCommand(args: string[]): Promise<number> {
       console.log(`  Patch approved: ${res.patchSummary.approved.join(', ') || '(none)'}`);
       console.log(`  Patch withheld: ${res.patchSummary.withheld.join(', ') || '(none)'}`);
     }
-    return 0;
+    return res.exitCode;
   } catch (err) {
     console.error(`shrike resume failed: ${err instanceof Error ? err.message : String(err)}`);
     return 1;

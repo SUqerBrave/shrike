@@ -66,6 +66,8 @@ export function getAllowedTools(
         'get_finding',
         'register_precondition',
         'escalate_to_deep',
+        'request_investigation',
+        'request_verification',
         'agent_finish',
       ];
     case 'auditor_deep':
@@ -83,6 +85,8 @@ export function getAllowedTools(
         'list_findings',
         'get_finding',
         'register_precondition',
+        'request_investigation',
+        'request_verification',
         ...(isRoot
           ? ['spawn_agent', 'wait_agents', 'send_agent_msg', 'view_agent_graph', 'finish_audit']
           : ['agent_finish']),
@@ -95,6 +99,7 @@ export function getAllowedTools(
         'rg_search',
         'ast_query',
         'update_coverage',
+        'request_investigation',
         ...SANDBOX_DYNAMIC_TOOLS,
         'agent_finish',
       ];

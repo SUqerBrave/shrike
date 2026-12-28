@@ -159,6 +159,7 @@ shrike login qwen_token_plan          # QwenCloud / 阿里云百炼 Token Plan�
 shrike login anthropic_api            # Anthropic Direct API
 shrike login claude_code              # 复用本地官方 claude CLI（Pro / Max 订阅）
 shrike login codex_local              # 复用本地官方 codex CLI（ChatGPT Plus / Pro 订阅）
+shrike login aimlapi                  # AIML API 多模型网关（自动过滤 chat-completions 模型）
 shrike login local_self_hosted        # 自托管 vLLM / SGLang / Ollama（sandbox_verifier）
 
 # 查看全部 Provider 登录态与来源（不回显任何明文密钥）
@@ -172,7 +173,7 @@ shrike logout --all
 
 凭据解析优先级：**显式环境变量 `ENV` > `~/.shrike/auth.db` 中保存的 OAuth / API Key**（同源 `*_fast` / `*_utility` 辅助 Provider 自动继承主订阅登录态）。
 
-内置支持：`qwen_token_plan`、`claude_code`、`codex_local`、`anthropic_api`、`openai_api`、`deepseek_api`、`zhipu_glm`、`moonshot_kimi`、`openrouter`、`github_models`（支持导入 `gh auth token`）、`local_self_hosted`。
+内置支持：`qwen_token_plan`、`claude_code`、`codex_local`、`anthropic_api`、`openai_api`、`deepseek_api`、`zhipu_glm`、`moonshot_kimi`、`openrouter`、`aimlapi`（仅保留 `openai/chat-completions` 模型）、`github_models`（支持导入 `gh auth token`）、`local_self_hosted`。
 
 若在 CI/CD 中运行，仍可直接使用环境变量：
 

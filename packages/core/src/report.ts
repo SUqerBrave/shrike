@@ -27,9 +27,17 @@ export function renderMarkdownReport(opts: {
     `# Shrike 防御性白盒安全审计报告`,
     '',
     `- **Run ID**：\`${opts.meta.runId}\``,
+    ...(opts.meta.reportVersion ? [`- **报告版本**：\`v${opts.meta.reportVersion}\``] : []),
     `- **审计目标**：${opts.meta.targets.map((t) => `\`${t}\``).join(', ')}`,
+    ...(opts.meta.gitRevision
+      ? [
+          `- **目标 Git 修订**：\`${opts.meta.gitRevision.commit.slice(0, 12)}\`${opts.meta.gitRevision.branch ? `（分支 \`${opts.meta.gitRevision.branch}\`）` : ''}${opts.meta.gitRevision.dirty ? ' [dirty]' : ''}`,
+        ]
+      : []),
     `- **模式 / 验证策略**：\`${opts.meta.mode}\` / \`${opts.meta.verifyMode}\` / \`${opts.meta.scopeMode}\``,
     `- **状态**：\`${opts.meta.status}\``,
+    ...(opts.meta.workers ? [`- **已完成任务**：${opts.meta.workers.completed}/${opts.meta.workers.total}`] : []),
+    ...(opts.meta.status !== 'completed' ? ['> 本次运行未完整结束，结果仅供参考。'] : []),
     '',
     '## 摘要统计',
     '',
@@ -219,6 +227,8 @@ export function renderSarifReport(opts: {
           runId: opts.meta.runId,
           targets: opts.meta.targets,
           status: opts.meta.status,
+          ...(opts.meta.reportVersion !== undefined ? { reportVersion: opts.meta.reportVersion } : {}),
+          ...(opts.meta.gitRevision ? { gitRevision: opts.meta.gitRevision } : {}),
         },
       },
     ],

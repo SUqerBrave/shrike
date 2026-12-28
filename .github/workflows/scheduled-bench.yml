@@ -1,0 +1,49 @@
+name: Scheduled Benchmark Trend
+on:
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: 'Number of repeated E2E benchmark iterations'
+        required: false
+        default: '5'
+      files:
+        description: 'Synthetic large repository file count'
+        required: false
+        default: '400'
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
+      - run: cargo build --workspace --release --locked
+      - name: Run synthetic store benchmark
+        run: bun run bench:store --workers 5000 --events 100000 | tee bench-store-latest.json
+      - name: Run repeated E2E benchmark
+        run: >
+          bun run bench:e2e
+          --runs "${{ inputs.runs || '5' }}"
+          --files "${{ inputs.files || '400' }}"
+          --out bench-e2e-latest.json
+          --history-dir bench-history
+      - name: Archive benchmark snapshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: shrike-benchmark-snapshots
+          path: |
+            bench-store-latest.json
+            bench-e2e-latest.json
+            bench-history/
+          retention-days: 90

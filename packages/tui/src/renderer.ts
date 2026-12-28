@@ -15,42 +15,30 @@ import {
 import { ALL_MODEL_ROLES, type ProviderConfig } from '@shrike/schema';
 import { displayWidth, padRight, style, wrapText } from './ansi';
 import { matchSlashCommands } from './commands';
+import {
+  SPINNER,
+  computeSplitLayout,
+  findingDetailLines,
+  findingLayout,
+  findingPageSize,
+  flattenAgentTree,
+  roundedBox,
+  type SplitLayout,
+} from './layout';
 import { matchingSessions } from './sessions';
 import type { ModelHubTab, TuiAgentItem, TuiAgentLogEntry, TuiState } from './state';
 
-const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+export {
+  computeSplitLayout,
+  findingDetailLines,
+  findingPageSize,
+  flattenAgentTree,
+  type SplitLayout,
+};
 
 function shortModel(ref: string): string {
   const slash = ref.indexOf('/');
   return slash >= 0 ? ref.slice(slash + 1) : ref;
-}
-
-function roundedBox(
-  title: string,
-  contentLines: readonly string[],
-  width: number,
-  focused = false,
-  footerHint?: string,
-): string[] {
-  const innerW = Math.max(4, width - 2);
-  const b = focused ? style.borderFocus : style.border;
-  const titleChunk = title ? ` ${title} ` : '';
-  const topFill = Math.max(0, innerW - displayWidth(titleChunk));
-  const top = `${b('╭')}${titleChunk ? style.bold(style.accent(titleChunk)) : ''}${b('─'.repeat(topFill))}${b('╮')}`;
-
-  const body = contentLines.map(
-    (line) => `${b('│')}${padRight(line, innerW)}${b('│')}`,
-  );
-
-  let bottom: string;
-  if (footerHint) {
-    const hintChunk = ` ${footerHint} `;
-    const botFill = Math.max(0, innerW - displayWidth(hintChunk));
-    bottom = `${b('╰')}${style.muted(hintChunk)}${b('─'.repeat(botFill))}${b('╯')}`;
-  } else {
-    bottom = `${b('╰')}${b('─'.repeat(innerW))}${b('╯')}`;
-  }
-  return [top, ...body, bottom];
 }
 
 function providerStatus(id: string, p: ProviderConfig, state: TuiState): string {
@@ -264,10 +252,12 @@ function buildTranscriptLines(state: TuiState, width: number): string[] {
 
     if (block.kind === 'finding') {
       const title = block.title ?? 'Finding';
-      out.push(` ${style.yellow('▲')} ${style.bold(title)}`);
+      wrapText(title, contentW).forEach((line, i) => {
+        out.push(`${i === 0 ? ' ' + style.yellow('▲') + ' ' : '   '}${style.bold(line)}`);
+      });
       for (const line of block.lines) {
         for (const w of wrapText(line, contentW)) {
-          out.push(`   ${w}`);
+          out.push(`   ${style.dim(w)}`);
         }
       }
       out.push('');
@@ -676,49 +666,44 @@ function renderLoginOverlay(state: TuiState, width: number, maxH: number): strin
   );
 }
 
-export function findingDetailLines(state: TuiState, width: number): string[] {
-  const finding = state.findings[state.selectedFindingIdx];
-  if (!finding) return [];
-  const content = [
-    finding.title,
-    `${finding.id} · ${finding.category} · ${finding.state} · confidence ${finding.confidence}`,
-    ...finding.callChain.map(c => `→ ${c.file}:${c.startLine}-${c.endLine} ${c.symbol}`),
-    `Root cause: ${finding.rootCause}`,
-    `Impact: ${finding.businessImpact}`,
-    `Fix: ${finding.remediationAdvice}`,
-  ];
-  if (finding.verificationSummary) content.push(`Verification: ${finding.verificationSummary}`);
-  if (state.patchDiffPreview) content.push('Patch diff', state.patchDiffPreview);
-  return content.flatMap(line => wrapText(line.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, ' '), width - 6))
-    .map(line => '  ' + line);
-}
 
-export function findingPageSize(state: TuiState, maxH: number): number {
-  const count = Math.min(6, state.findings.length, Math.floor(maxH / 4));
-  return Math.max(1, maxH - 4 - count - Number(state.preconditions.length > 0)
-    - Number(Boolean(state.statusNotice)) - Number(Boolean(state.findingsError)));
-}
 
-function renderFindingsOverlay(state: TuiState, width: number, maxH: number): string[] {
+function renderFindingsOverlay(state: TuiState, cols: number, maxH: number): string[] {
+  const { width, listWidth, count, page, detailWidth } = findingLayout(state, cols, maxH);
   const lines: string[] = [style.dim(`  Run  ${state.currentRunId ?? '—'}`)];
   if (state.findingsError) lines.push(style.red(`  读取失败 · ${state.findingsError}`));
   const index = state.selectedFindingIdx;
   const total = state.findings.length;
   if (total) {
-    const count = Math.min(6, total, Math.floor(maxH / 4));
     const start = Math.max(0, Math.min(index - Math.floor(count / 2), total - count));
-    state.findings.slice(start, start + count).forEach((finding, offset) => {
+    const list = state.findings.slice(start, start + count).map((finding, offset) => {
+      const excluded = finding.state === 'RuledOut';
       const high = finding.severity === 'high';
-      const severity = finding.state === 'RuledOut' ? '已排除' : high ? 'HIGH' : 'MED ';
-      const row = `[${severity}] ${finding.title.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')}`;
-      if (start + offset === index) lines.push(style.selected(' > ' + row));
-      else lines.push('   ' + (high ? style.red(row) : style.yellow(row)));
+      const severity = excluded ? '排除' : high ? 'HIGH' : 'MED ';
+      const title = finding.title.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
+      const rowWidth = (listWidth || width - 2) - 2;
+      if (start + offset === index) {
+        return ' ' + style.selected(padRight(`› ${severity}  ${title}`, rowWidth));
+      }
+      const badge = excluded ? style.dim(severity) : high ? style.red(severity) : style.yellow(severity);
+      return ' ' + padRight(`  ${badge}  ${excluded ? style.dim(title) : title}`, rowWidth);
     });
-    const details = findingDetailLines(state, width);
-    const page = findingPageSize(state, maxH);
+    const details = findingDetailLines(state, detailWidth, page);
     const top = Math.min(state.findingScroll, Math.max(0, details.length - page));
-    lines.push(style.dim(`  ${index + 1}/${total} · 详情 ${top + 1}–${Math.min(top + page, details.length)}/${details.length}`));
-    lines.push(...details.slice(top, top + page));
+    const visible = details.slice(top, top + page);
+    const position = `${index + 1}/${total}`;
+    const range = details.length > page ? `  ${top + 1}–${top + visible.length}/${details.length}` : '';
+    const divider = (label: string, size: number) =>
+      style.muted(`  ${label}  ` + '─'.repeat(Math.max(0, size - displayWidth(label) - 6)));
+    if (listWidth) {
+      const columns = (left: string, right: string) => padRight(left, listWidth) + style.border('│') + right;
+      lines.push(columns(divider(`列表  ${position}`, listWidth), divider(`详情${range}`, detailWidth - 2)));
+      for (let i = 0; i < Math.max(list.length, visible.length); i++) {
+        lines.push(columns(list[i] ?? '', visible[i] ?? ''));
+      }
+    } else {
+      lines.push(...list, divider(`详情  ${position}${range}`, width - 2), ...visible);
+    }
   } else if (!state.findingsError) {
     lines.push(style.muted(state.auditRunning ? '  正在运行，发现记录会自动显示。' : '  当前没有发现记录。'));
   }
@@ -760,55 +745,7 @@ function renderBenchOverlay(state: TuiState, width: number, maxH: number): strin
   );
 }
 
-export interface SplitLayout {
-  readonly leftW: number;
-  readonly rightW: number;
-  readonly mainH: number;
-  readonly innerH: number;
-  readonly listStartRow: number; // 1-indexed row of first selectable row in left pane
-  readonly composerTopRow: number; // 1-indexed row of top border of composer box
-}
 
-export function computeSplitLayout(colsInput: number, rowsInput: number, chromeH: number): SplitLayout {
-  const cols = Math.max(80, colsInput);
-  const rows = Math.max(20, rowsInput);
-  const leftW = Math.max(30, Math.min(44, Math.floor(cols * 0.35)));
-  const rightW = cols - leftW;
-  const mainH = Math.max(6, rows - chromeH);
-  const innerH = Math.max(4, mainH - 2);
-  return {
-    leftW,
-    rightW,
-    mainH,
-    innerH,
-    listStartRow: 2,
-    composerTopRow: Math.max(1, rows - 3),
-  };
-}
-
-export function flattenAgentTree(
-  agents: readonly TuiAgentItem[],
-): Array<{ agent: TuiAgentItem; depth: number }> {
-  const out: Array<{ agent: TuiAgentItem; depth: number }> = [];
-  const visited = new Set<string>();
-  const visit = (parentId: string | null, depth: number) => {
-    for (const a of agents) {
-      if (visited.has(a.agentId)) continue;
-      if (a.parentId !== parentId) continue;
-      visited.add(a.agentId);
-      out.push({ agent: a, depth });
-      visit(a.agentId, depth + 1);
-    }
-  };
-  visit(null, 0);
-  for (const a of agents) {
-    if (!visited.has(a.agentId)) {
-      visited.add(a.agentId);
-      out.push({ agent: a, depth: 0 });
-    }
-  }
-  return out;
-}
 
 function agentStatusIcon(s: TuiAgentItem['status'], tick: number): string {
   return s === 'running'
@@ -817,7 +754,9 @@ function agentStatusIcon(s: TuiAgentItem['status'], tick: number): string {
       ? style.green('✓')
       : s === 'failed'
         ? style.red('✗')
-        : style.yellow('◌');
+        : s === 'waiting_children'
+          ? style.yellow('◷')
+          : style.yellow('◌');
 }
 
 function formatAgentLogLines(logs: readonly TuiAgentLogEntry[], maxW: number): string[] {
@@ -892,7 +831,7 @@ function buildSplitAgentRows(
   allRows.push(allSelected ? style.selected(padRight(allLabel, leftInnerW)) : allLabel);
 
   for (const { agent, depth } of flat) {
-    const indent = '  '.repeat(Math.min(depth, 3));
+    const indent = '  '.repeat(Math.min(depth, 4));
     const icon = agentStatusIcon(agent.status, state.tick);
     const shortName = agent.name.length > 22 ? `${agent.name.slice(0, 21)}…` : agent.name;
     const turnBadge =
@@ -901,7 +840,9 @@ function buildSplitAgentRows(
         : '';
     const findingBadge =
       agent.findingsCount > 0 ? style.yellow(` ▲${agent.findingsCount}`) : '';
-    const rawLine = ` ${indent}${icon} ${shortName}${turnBadge}${findingBadge}`;
+    const mergedCount = agent.dispatchMeta?.sources?.length ?? 0;
+    const mergeBadge = mergedCount > 1 ? style.cyan(` ×${mergedCount}`) : '';
+    const rawLine = ` ${indent}${icon} ${shortName}${turnBadge}${findingBadge}${mergeBadge}`;
     const isSel = state.selectedAgentId === agent.agentId;
     allRows.push(isSel ? style.selected(padRight(rawLine, leftInnerW)) : rawLine);
   }
@@ -949,12 +890,33 @@ function buildSplitAgentRows(
           ? style.green('DONE')
           : selectedAgent.status === 'failed'
             ? style.red('FAILED')
-            : style.yellow(selectedAgent.status.toUpperCase());
+            : selectedAgent.status === 'waiting_children'
+              ? style.yellow('WAITING_CHILDREN')
+              : style.yellow(selectedAgent.status.toUpperCase());
     const turnStr = `${selectedAgent.turn}${selectedAgent.maxTurns ? `/${selectedAgent.maxTurns}` : ''}`;
+    const dispatchHeaderLines: string[] = [];
+    if (selectedAgent.dispatchMeta) {
+      const dm = selectedAgent.dispatchMeta;
+      const srcCount = dm.sources?.length ?? 1;
+      const metaParts = [
+        `${style.dim('from:')} ${style.cyan(dm.dispatchedBy)}`,
+        `${style.dim('kind:')} ${dm.taskKind}`,
+        ...(dm.priority ? [`${style.dim('prio:')} ${dm.priority}`] : []),
+        `${style.dim('sources:')} ${srcCount}`,
+      ];
+      dispatchHeaderLines.push(` ${metaParts.join('  ·  ')}`);
+      if (dm.hypothesis) {
+        const wrappedHyp = wrapText(`hypothesis: ${dm.hypothesis}`, Math.max(16, rightInnerW - 2));
+        for (const hLine of wrappedHyp.slice(0, 2)) {
+          dispatchHeaderLines.push(` ${style.muted(hLine)}`);
+        }
+      }
+    }
     const headerLines = [
       ` ${agentStatusIcon(selectedAgent.status, state.tick)} ${statusLabel}  ${style.dim('model:')} ${style.cyan(selectedAgent.modelRef ?? 'spawning…')}  ${style.dim('turn:')} ${turnStr}  ${style.dim(`${elapsedSec}s`)}`,
       ` ${style.dim('tokens:')} in=${selectedAgent.inputTokens} out=${selectedAgent.outputTokens} cache=${selectedAgent.cacheReadTokens}  ·  ${style.dim('tools:')} ${selectedAgent.toolCalls}  ·  ${style.dim('findings:')} ${selectedAgent.findingsCount}`,
       ` ${style.dim('last:')} ${selectedAgent.lastTool ?? '-'}${selectedAgent.summary ? `  ·  ${selectedAgent.summary}` : ''}`,
+      ...dispatchHeaderLines,
       style.border('─'.repeat(Math.max(4, rightInnerW))),
     ];
     const logH = Math.max(2, innerH - headerLines.length);
@@ -1115,7 +1077,7 @@ export function renderFrame(state: TuiState, colsInput = 100, rowsInput = 28): s
         break;
       }
       case 'findings':
-        box = renderFindingsOverlay(state, overlayW, maxOverlayH);
+        box = renderFindingsOverlay(state, cols, maxOverlayH);
         break;
       case 'bench':
         box = renderBenchOverlay(state, overlayW, maxOverlayH);

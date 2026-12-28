@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import type { ProviderConfig, ShrikeConfig } from '@shrike/schema';
-import { getLoginProviderDef } from './auth-providers';
+import { getLoginProviderDef, isSupportedProviderModelEntry } from './auth-providers';
 import { resolveProviderAuth, type AuthStore } from './auth-store';
 import { MODEL_PRESETS } from './config-writer';
 
@@ -108,7 +108,14 @@ function parseModelsPayload(
       name?: unknown;
       display_name?: unknown;
       owned_by?: unknown;
+      type?: unknown;
+      info?: unknown;
     };
+    if (!isSupportedProviderModelEntry(providerId, rec)) continue;
+    let infoName: unknown;
+    if (rec.info && typeof rec.info === 'object' && 'name' in rec.info) {
+      infoName = rec.info.name;
+    }
     const rawId =
       typeof rec.id === 'string' && rec.id.trim()
         ? rec.id.trim()
@@ -117,11 +124,20 @@ function parseModelsPayload(
           : '';
     if (!rawId || seen.has(rawId)) continue;
     seen.add(rawId);
+    const rawName = typeof rec.name === 'string' ? rec.name.trim() : '';
+    const displayName =
+      providerId === 'aimlapi'
+        ? (typeof infoName === 'string' ? infoName.trim() : '') ||
+          rawName ||
+          (typeof rec.display_name === 'string' ? rec.display_name : undefined)
+        : typeof rec.display_name === 'string'
+          ? rec.display_name
+          : undefined;
     out.push({
       id: rawId,
       ref: `${providerId}/${rawId}`,
       providerId,
-      displayName: typeof rec.display_name === 'string' ? rec.display_name : undefined,
+      displayName: displayName || undefined,
       ownedBy: typeof rec.owned_by === 'string' ? rec.owned_by : undefined,
       source: 'live',
     });

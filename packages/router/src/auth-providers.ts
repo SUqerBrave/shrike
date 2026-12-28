@@ -206,6 +206,20 @@ export const BUILTIN_LOGIN_PROVIDERS: readonly LoginProviderDef[] = [
     requireApiKey: true,
   },
   {
+    id: 'aimlapi',
+    name: 'AIML API',
+    category: 'direct_api',
+    description: 'AIML API 统一多模型网关（OpenAI 兼容，仅保留 chat-completions 模型）',
+    authUrl: 'https://aimlapi.com/app/keys/',
+    defaultBaseUrl: 'https://api.aimlapi.com/v1',
+    defaultProtocol: 'openai',
+    defaultApiKeyEnv: 'AIMLAPI_API_KEY',
+    defaultPolicyZone: 'defensive_frontier',
+    defaultRuntime: 'direct_api',
+    defaultBilling: 'metered_usd',
+    requireApiKey: true,
+  },
+  {
     id: 'github_models',
     name: 'GitHub Models',
     category: 'direct_api',
@@ -276,7 +290,18 @@ export interface ApiKeyValidationResult {
   readonly detail: string;
 }
 
-function extractModelIds(payload: unknown): string[] {
+/**
+ * AIML API `/v1/models` mixes chat completions with image/video/audio/embedding
+ * SKUs. Only `openai/chat-completions` entries are usable by Shrike's runtimes.
+ */
+export function isSupportedProviderModelEntry(
+  providerId: string,
+  entry: { type?: unknown },
+): boolean {
+  return providerId !== 'aimlapi' || entry.type === 'openai/chat-completions';
+}
+
+function extractModelIds(payload: unknown, providerId?: string): string[] {
   const obj = payload as { data?: unknown; models?: unknown } | null;
   const rawList = Array.isArray(obj?.data)
     ? obj.data
@@ -289,7 +314,8 @@ function extractModelIds(payload: unknown): string[] {
   const ids: string[] = [];
   for (const item of rawList) {
     if (!item || typeof item !== 'object') continue;
-    const rec = item as { id?: unknown; name?: unknown };
+    const rec = item as { id?: unknown; name?: unknown; type?: unknown };
+    if (providerId && !isSupportedProviderModelEntry(providerId, rec)) continue;
     const id =
       typeof rec.id === 'string' && rec.id.trim()
         ? rec.id.trim()
@@ -307,6 +333,7 @@ export async function validateApiKeyEndpoint(opts: {
   baseUrl: string;
   protocol: 'openai' | 'anthropic';
   apiKey: string;
+  providerId?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }): Promise<ApiKeyValidationResult> {
@@ -360,7 +387,7 @@ export async function validateApiKeyEndpoint(opts: {
     let modelIds: string[] = [];
     try {
       const json: unknown = await res.json();
-      modelIds = extractModelIds(json);
+      modelIds = extractModelIds(json, opts.providerId);
     } catch {
       modelIds = [];
     }

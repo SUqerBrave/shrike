@@ -1,4 +1,4 @@
-import { ToolBus } from '@shrike/mcp-server';
+import type { DispatchInvestigationRequest, DispatchReceipt, ToolBus } from '@shrike/mcp-server';
 import { VerifierUnavailableError, type ModelRouter } from '@shrike/router';
 import {
   ShrikeProxyClient,
@@ -18,6 +18,7 @@ import {
   type VerificationTicket,
 } from '@shrike/schema';
 import type { RunStore } from '@shrike/store';
+import type { RunControl } from './run-control';
 import { runAgentLoop, type AgentLoopResult } from './agent-loop';
 import type { AgentCoordinator } from './coordinator';
 import type { ShrikeEventBus } from './events';
@@ -62,6 +63,83 @@ export function buildVerificationTicket(
       workDir: opts.workDir ?? `/workspace/work/vt-${finding.id}`,
     },
   };
+}
+
+export function buildAdHocVerificationTicket(opts: {
+  ticketId: string;
+  targetRef: string;
+  hypothesis: string;
+  expectedOutcome: string;
+  mode: VerificationMode;
+  targetBaseUrl?: string;
+  maxConcurrency: number;
+  timeoutSec: number;
+  workDir?: string;
+}): VerificationTicket {
+  const [filePart, linePart] = opts.targetRef.split(':');
+  const parsedLine = linePart ? Number.parseInt(linePart, 10) : 1;
+  return {
+    ticketId: opts.ticketId,
+    findingId: opts.ticketId,
+    category: 'business_logic',
+    verificationMode: opts.mode,
+    targetBaseUrl: opts.targetBaseUrl,
+    entryHint: {
+      method: 'POST',
+      path: opts.targetRef.startsWith('/') ? opts.targetRef : '/',
+      file: filePart || opts.targetRef,
+      line: Number.isFinite(parsedLine) && parsedLine > 0 ? parsedLine : 1,
+    },
+    callChainSummary: [opts.targetRef],
+    hypothesisAssertion: opts.hypothesis,
+    expectedInvariant: opts.expectedOutcome,
+    testAccountsRef: ['user_a', 'user_b'],
+    constraints: {
+      timeoutSec: opts.timeoutSec,
+      maxConcurrency: opts.maxConcurrency,
+      readonlyRepoPath: '/workspace/repo',
+      workDir: opts.workDir ?? `/workspace/work/${opts.ticketId}`,
+    },
+  };
+}
+
+export function buildVerifierSystemPrompt(bootHint?: InSandboxBootHint): string {
+  const selfBootLines = bootHint
+    ? [
+        '',
+        'In-Sandbox Service Self-Boot (no Dockerfile / external URL — Strix mode):',
+        `- Detected stack: ${bootHint.stack}${bootHint.entrypoint ? ` (entry: ${bootHint.entrypoint})` : ''}`,
+        `- Writable copy dir: ${bootHint.workAppDir} (NEVER write into read-only /workspace/repo)`,
+        `- Suggested port: ${bootHint.suggestedPort}`,
+        '- Step A (reuse first): Check if a server is already listening (`curl -fsS http://127.0.0.1:' +
+          bootHint.suggestedPort +
+          '/health || ss -tln | grep ' +
+          bootHint.suggestedPort +
+          '`). Reuse it instead of starting a duplicate.',
+        '- Step B (start detached): If not running, copy once & start in background using `setsid ... </dev/null >/tmp/target-app.log 2>&1 &`, then poll until listening (inspect /tmp/target-app.log on failure).',
+        '  Suggested commands:',
+        ...bootHint.suggestedCommands.map((c) => `    ${c}`),
+        `- Step C (proxy loopback recording): NO_PROXY includes 127.0.0.1, so force curl through shrike-proxy using \`curl --proxy http://127.0.0.1:48080 --noproxy "" -sS -i http://127.0.0.1:${bootHint.suggestedPort}/...\`. For race_condition, call \`run_race_burst(host="127.0.0.1", port=${bootHint.suggestedPort}, method=..., path=..., headers=..., body=..., concurrency=10-20)\` directly.`,
+        '- Step D (fallback for pure libraries): If no HTTP entrypoint exists or cannot boot, write and execute an isolated harness/concurrency test script in /workspace/work calling target functions directly.',
+      ]
+    : [];
+
+  return [
+    'You are an isolated sandbox dynamic verification agent operating inside shrike-sandbox.',
+    'Your job is to verify the assigned VerificationTicket against the target service (live/booted or self-started inside this sandbox) using real HTTP traffic recorded by shrike-proxy, then call submit_verification_result.',
+    'If during verification you uncover a new bypass chain, secondary attack surface, or unexamined security flaw, call request_investigation to dispatch a follow-up auditor.',
+    'Environment:',
+    '- Source repo is mounted read-only at /workspace/repo.',
+    '- Writable scratch dir is /workspace/work.',
+    '- http_proxy/https_proxy (http://127.0.0.1:48080) is pre-configured for curl, python3, and node inside sandbox_exec.',
+    'Procedure:',
+    '1. Inspect /workspace/repo (e.g. via sandbox_exec ls/cat) if needed to confirm exact routes, auth headers, payload schema, and any state/health endpoints.',
+    '2. If targetBaseUrl is set, send real HTTP verification requests through the proxy via sandbox_exec (curl -sS -i ...) or proxy_replay. If targetBaseUrl is unset, follow the In-Sandbox Service Self-Boot instructions below.',
+    '3. For race_condition tickets, use run_race_burst with host, port, structured fields (method, path, headers, body) or valid HTTP/1.1 rawHttpRequest, and concurrency (e.g. 10-20).',
+    '4. Call proxy_list_requests to obtain real exchangeIds. NEVER fabricate exchangeIds.',
+    '5. Call submit_verification_result with outcome ("verified_reproducible" | "blocked_by_control" | "env_blocked"), modeUsed, real exchangeIds, summaryForFrontier, stateDiffSummary (if observed), and regressionAssertion.',
+    ...selfBootLines,
+  ].join('\n');
 }
 
 /**
@@ -142,6 +220,247 @@ export function applyVerificationResult(
   return updated;
 }
 
+export interface RunSingleVerificationTaskOptions {
+  readonly runId: string;
+  readonly repoRoot: string;
+  readonly config: ShrikeConfig;
+  readonly router: ModelRouter;
+  readonly runStore: RunStore;
+  readonly coordinator: AgentCoordinator;
+  readonly toolBus: ToolBus;
+  readonly units: readonly AuditUnit[];
+  readonly sandboxSession: SandboxSession;
+  readonly proxyClient?: ShrikeProxyClient;
+  readonly mode: VerificationMode;
+  readonly targetBaseUrl?: string;
+  readonly agentId: string;
+  readonly agentName: string;
+  readonly finding?: Finding;
+  readonly adHoc?: {
+    readonly targetRef: string;
+    readonly hypothesis: string;
+    readonly expectedOutcome: string;
+  };
+  readonly control?: RunControl;
+  readonly eventBus?: ShrikeEventBus;
+  readonly onRequestInvestigation?: (req: DispatchInvestigationRequest) => DispatchReceipt;
+}
+
+export interface SingleVerificationOutcome {
+  readonly status: 'completed' | 'failed' | 'stopped';
+  readonly summary?: string;
+  readonly verifierUnavailable?: boolean;
+  readonly classification?: 'verified' | 'ruled_out' | 'static_only';
+  readonly proxyClient?: ShrikeProxyClient;
+}
+
+/**
+ * Executes a single `poc_verifier` task (either linked to a Finding or an ad-hoc
+ * verification hypothesis). Supports reverse investigation dispatch via `onRequestInvestigation`.
+ */
+export async function runSingleVerificationTask(
+  opts: RunSingleVerificationTaskOptions,
+): Promise<SingleVerificationOutcome> {
+  let proxyClient = opts.proxyClient;
+  let effectiveBaseUrl = opts.targetBaseUrl;
+
+  const buildTicket = (baseUrl?: string): VerificationTicket =>
+    opts.finding
+      ? buildVerificationTicket(opts.finding, {
+          mode: opts.mode,
+          targetBaseUrl: baseUrl,
+          maxConcurrency: opts.config.sandbox.raceBurst.maxConcurrency,
+          timeoutSec: opts.config.sandbox.timeoutSec,
+        })
+      : buildAdHocVerificationTicket({
+          ticketId: `vt-${opts.agentId}`,
+          targetRef: opts.adHoc?.targetRef ?? 'unknown',
+          hypothesis: opts.adHoc?.hypothesis ?? '',
+          expectedOutcome: opts.adHoc?.expectedOutcome ?? '',
+          mode: opts.mode,
+          targetBaseUrl: baseUrl,
+          maxConcurrency: opts.config.sandbox.raceBurst.maxConcurrency,
+          timeoutSec: opts.config.sandbox.timeoutSec,
+        });
+
+  const preTicket = buildTicket(effectiveBaseUrl);
+  opts.runStore.saveVerificationTicket(preTicket);
+
+  try {
+    if (!proxyClient) {
+      const endpoint = await opts.sandboxSession.getProxyEndpoint();
+      if (endpoint) {
+        proxyClient = new ShrikeProxyClient(endpoint.controlUrl);
+        await proxyClient.waitUntilReady(5000);
+      }
+      const maybeDeferred = opts.sandboxSession as Partial<DeferredSandboxSession>;
+      const resolvedSandboxKind =
+        maybeDeferred.resolvedKind ??
+        (opts.sandboxSession.kind === 'docker' || opts.sandboxSession.kind === 'local_harness'
+          ? opts.sandboxSession.kind
+          : undefined);
+      if (opts.targetBaseUrl && resolvedSandboxKind === 'docker') {
+        effectiveBaseUrl = rewriteTargetUrlForSandbox(opts.targetBaseUrl, 'docker');
+      }
+    }
+
+    const ticket =
+      effectiveBaseUrl !== preTicket.targetBaseUrl ? buildTicket(effectiveBaseUrl) : preTicket;
+    if (ticket !== preTicket) {
+      opts.runStore.saveVerificationTicket(ticket);
+    }
+
+    const bootHint: InSandboxBootHint | undefined = !ticket.targetBaseUrl
+      ? detectProjectRuntime(opts.repoRoot)
+      : undefined;
+
+    const tools = opts.toolBus.getToolDefinitions('poc_verifier', false);
+    const session = await opts.router.spawnForRole('poc_verifier', {
+      signal: opts.control?.signal,
+      runId: opts.runId,
+      agentId: opts.agentId,
+      systemPrompt: buildVerifierSystemPrompt(bootHint),
+      allowedTools: tools.map((t) => t.name),
+      tools,
+      workspacePath: opts.repoRoot,
+      workspaceMode: 'readonly',
+    });
+
+    let loopRes: AgentLoopResult;
+    try {
+      loopRes = await runAgentLoop({
+        session,
+        initialInput: `Verify this ticket strictly inside the sandbox and call submit_verification_result:\n\n${JSON.stringify(ticket, null, 2)}`,
+        toolBus: opts.toolBus,
+        toolContext: {
+          repoRoot: opts.repoRoot,
+          runStore: opts.runStore,
+          units: opts.units,
+          agentId: opts.agentId,
+          agentName: opts.agentName,
+          role: 'poc_verifier',
+          isRoot: false,
+          router: opts.router,
+          coordinator: opts.coordinator,
+          sandboxSession: opts.sandboxSession,
+          proxyClient,
+          maxRaceConcurrency: opts.config.sandbox.raceBurst.maxConcurrency,
+          verificationTicket: ticket,
+          onRequestInvestigation: opts.onRequestInvestigation,
+        },
+        router: opts.router,
+        maxTurns: resolveMaxTurnsForRole(opts.config.budget, 'poc_verifier'),
+        control: opts.control,
+        maxBudgetUsd: opts.control?.limitUsd ?? opts.config.budget.maxUsd,
+        maxWallClockSec: opts.config.budget.maxWallClockSecPerAgent,
+        submitGraceTurns: opts.config.budget.submitGraceTurns,
+        retryConfig: () => opts.router.config.retry,
+        eventBus: opts.eventBus,
+        runId: opts.runId,
+      });
+    } finally {
+      await session.close();
+    }
+
+    if (opts.control?.reason) {
+      return { status: 'stopped', summary: opts.control.reason, proxyClient };
+    }
+
+    const recorded = opts.runStore
+      .listVerifications()
+      .find((v) => v.ticketId === ticket.ticketId);
+    if (recorded) {
+      if (opts.finding) {
+        const updated = applyVerificationResult(opts.runStore, opts.finding, recorded);
+        const classification =
+          updated.state === 'DynamicallyVerified'
+            ? 'verified'
+            : updated.state === 'RuledOut'
+              ? 'ruled_out'
+              : 'static_only';
+        return {
+          status: 'completed',
+          summary: recorded.outcome,
+          classification,
+          proxyClient,
+        };
+      }
+      return {
+        status: 'completed',
+        summary: recorded.outcome,
+        classification:
+          recorded.outcome === 'verified_reproducible'
+            ? 'verified'
+            : recorded.outcome === 'blocked_by_control'
+              ? 'ruled_out'
+              : 'static_only',
+        proxyClient,
+      };
+    }
+
+    if (opts.finding) {
+      opts.runStore.saveFinding({
+        ...opts.finding,
+        state:
+          opts.finding.state === 'NeedsConfirmation' ? 'NeedsConfirmation' : 'StaticOnlyConfirmed',
+        confidence:
+          opts.finding.state === 'NeedsConfirmation' ? opts.finding.confidence : 'medium',
+        verificationSummary: `verifier_incomplete: ${loopRes.stopReason}`,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    return {
+      status: 'failed',
+      summary: 'no verification result submitted',
+      classification: 'static_only',
+      proxyClient,
+    };
+  } catch (err) {
+    if (err instanceof VerifierUnavailableError) {
+      if (opts.finding) {
+        opts.runStore.saveFinding({
+          ...opts.finding,
+          state: 'StaticOnlyConfirmed',
+          confidence: 'medium',
+          verificationSummary: `verifier_unavailable: ${err.message}`,
+          updatedAt: new Date().toISOString(),
+        });
+        opts.runStore.recordCoverage({
+          surface: `${opts.finding.callChain[0]?.file ?? opts.finding.id}:dynamic_verification`,
+          riskArea: opts.finding.category,
+          outcome: 'needs_follow_up',
+          evidence: `sandbox_verifier unavailable (${err.triedModels.join(', ')}); strictZoneIsolation prevented cloud fallback`,
+          agentName: 'runtime',
+          source: 'machine_observed',
+        });
+      }
+      return {
+        status: 'failed',
+        summary: 'VerifierUnavailableError',
+        verifierUnavailable: true,
+        classification: 'static_only',
+        proxyClient,
+      };
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    if (opts.finding) {
+      opts.runStore.saveFinding({
+        ...opts.finding,
+        state: 'StaticOnlyConfirmed',
+        confidence: 'medium',
+        verificationSummary: `verifier_error: ${msg}`,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    return {
+      status: 'failed',
+      summary: msg,
+      classification: 'static_only',
+      proxyClient,
+    };
+  }
+}
+
 export async function runDynamicVerificationStage(opts: {
   runId: string;
   repoRoot: string;
@@ -154,6 +473,7 @@ export async function runDynamicVerificationStage(opts: {
   sandboxSession: SandboxSession;
   mode: VerificationMode;
   targetBaseUrl?: string;
+  control?: RunControl;
   eventBus?: ShrikeEventBus;
 }): Promise<{ verified: number; ruledOut: number; staticOnly: number }> {
   const candidates = opts.runStore
@@ -175,19 +495,18 @@ export async function runDynamicVerificationStage(opts: {
 
   let proxyClient: ShrikeProxyClient | undefined;
   let verifierUnavailable = false;
-  let effectiveBaseUrl = opts.targetBaseUrl;
-  let resolvedSandboxKind: 'docker' | 'local_harness' | undefined;
 
   for (const finding of candidates) {
-    const preTicket = buildVerificationTicket(finding, {
-      mode: opts.mode,
-      targetBaseUrl: effectiveBaseUrl,
-      maxConcurrency: opts.config.sandbox.raceBurst.maxConcurrency,
-      timeoutSec: opts.config.sandbox.timeoutSec,
-    });
-    opts.runStore.saveVerificationTicket(preTicket);
+    if (opts.control?.reason) break;
 
     if (verifierUnavailable) {
+      const preTicket = buildVerificationTicket(finding, {
+        mode: opts.mode,
+        targetBaseUrl: opts.targetBaseUrl,
+        maxConcurrency: opts.config.sandbox.raceBurst.maxConcurrency,
+        timeoutSec: opts.config.sandbox.timeoutSec,
+      });
+      opts.runStore.saveVerificationTicket(preTicket);
       opts.runStore.saveFinding({
         ...finding,
         state: 'StaticOnlyConfirmed',
@@ -209,171 +528,34 @@ export async function runDynamicVerificationStage(opts: {
       status: 'running',
     });
 
-    try {
-      if (!proxyClient) {
-        const endpoint = await opts.sandboxSession.getProxyEndpoint();
-        if (endpoint) {
-          proxyClient = new ShrikeProxyClient(endpoint.controlUrl);
-          await proxyClient.waitUntilReady(5000);
-        }
-        const maybeDeferred = opts.sandboxSession as Partial<DeferredSandboxSession>;
-        resolvedSandboxKind =
-          maybeDeferred.resolvedKind ??
-          (opts.sandboxSession.kind === 'docker' || opts.sandboxSession.kind === 'local_harness'
-            ? opts.sandboxSession.kind
-            : undefined);
-        if (opts.targetBaseUrl && resolvedSandboxKind === 'docker') {
-          effectiveBaseUrl = rewriteTargetUrlForSandbox(opts.targetBaseUrl, 'docker');
-        }
-      }
+    const outcome = await runSingleVerificationTask({
+      runId: opts.runId,
+      repoRoot: opts.repoRoot,
+      config: opts.config,
+      router: opts.router,
+      runStore: opts.runStore,
+      coordinator: opts.coordinator,
+      toolBus: opts.toolBus,
+      units: opts.units,
+      sandboxSession: opts.sandboxSession,
+      proxyClient,
+      mode: opts.mode,
+      targetBaseUrl: opts.targetBaseUrl,
+      agentId,
+      agentName,
+      finding,
+      control: opts.control,
+      eventBus: opts.eventBus,
+    });
 
-      const ticket =
-        effectiveBaseUrl !== preTicket.targetBaseUrl
-          ? buildVerificationTicket(finding, {
-              mode: opts.mode,
-              targetBaseUrl: effectiveBaseUrl,
-              maxConcurrency: opts.config.sandbox.raceBurst.maxConcurrency,
-              timeoutSec: opts.config.sandbox.timeoutSec,
-            })
-          : preTicket;
-      if (ticket !== preTicket) {
-        opts.runStore.saveVerificationTicket(ticket);
-      }
+    proxyClient = outcome.proxyClient ?? proxyClient;
+    if (outcome.verifierUnavailable) verifierUnavailable = true;
+    if (outcome.classification === 'verified') verified += 1;
+    else if (outcome.classification === 'ruled_out') ruledOut += 1;
+    else if (outcome.classification === 'static_only') staticOnly += 1;
 
-      const bootHint: InSandboxBootHint | undefined = !ticket.targetBaseUrl
-        ? detectProjectRuntime(opts.repoRoot)
-        : undefined;
-
-      const selfBootLines = bootHint
-        ? [
-            '',
-            'In-Sandbox Service Self-Boot (no Dockerfile / external URL — Strix mode):',
-            `- Detected stack: ${bootHint.stack}${bootHint.entrypoint ? ` (entry: ${bootHint.entrypoint})` : ''}`,
-            `- Writable copy dir: ${bootHint.workAppDir} (NEVER write into read-only /workspace/repo)`,
-            `- Suggested port: ${bootHint.suggestedPort}`,
-            '- Step A (reuse first): Check if a server is already listening (`curl -fsS http://127.0.0.1:' +
-              bootHint.suggestedPort +
-              '/health || ss -tln | grep ' +
-              bootHint.suggestedPort +
-              '`). Reuse it instead of starting a duplicate.',
-            '- Step B (start detached): If not running, copy once & start in background using `setsid ... </dev/null >/tmp/target-app.log 2>&1 &`, then poll until listening (inspect /tmp/target-app.log on failure).',
-            '  Suggested commands:',
-            ...bootHint.suggestedCommands.map((c) => `    ${c}`),
-            `- Step C (proxy loopback recording): NO_PROXY includes 127.0.0.1, so force curl through shrike-proxy using \`curl --proxy http://127.0.0.1:48080 --noproxy "" -sS -i http://127.0.0.1:${bootHint.suggestedPort}/...\`. For race_condition, call \`run_race_burst(host="127.0.0.1", port=${bootHint.suggestedPort}, method=..., path=..., headers=..., body=..., concurrency=10-20)\` directly.`,
-            '- Step D (fallback for pure libraries): If no HTTP entrypoint exists or cannot boot, write and execute an isolated harness/concurrency test script in /workspace/work calling target functions directly.',
-          ]
-        : [];
-
-      const session = await opts.router.spawnForRole('poc_verifier', {
-        runId: opts.runId,
-        agentId,
-        systemPrompt: [
-          'You are an isolated sandbox dynamic verification agent operating inside shrike-sandbox.',
-          'Your job is to verify the assigned VerificationTicket against the target service (live/booted or self-started inside this sandbox) using real HTTP traffic recorded by shrike-proxy, then call submit_verification_result.',
-          'Environment:',
-          '- Source repo is mounted read-only at /workspace/repo.',
-          '- Writable scratch dir is /workspace/work.',
-          '- http_proxy/https_proxy (http://127.0.0.1:48080) is pre-configured for curl, python3, and node inside sandbox_exec.',
-          'Procedure:',
-          '1. Inspect /workspace/repo (e.g. via sandbox_exec ls/cat) if needed to confirm exact routes, auth headers, payload schema, and any state/health endpoints.',
-          '2. If targetBaseUrl is set, send real HTTP verification requests through the proxy via sandbox_exec (curl -sS -i ...) or proxy_replay. If targetBaseUrl is unset, follow the In-Sandbox Service Self-Boot instructions below.',
-          '3. For race_condition tickets, use run_race_burst with host, port, structured fields (method, path, headers, body) or valid HTTP/1.1 rawHttpRequest, and concurrency (e.g. 10-20).',
-          '4. Call proxy_list_requests to obtain real exchangeIds. NEVER fabricate exchangeIds.',
-          '5. Call submit_verification_result with outcome ("verified_reproducible" | "blocked_by_control" | "env_blocked"), modeUsed, real exchangeIds, summaryForFrontier, stateDiffSummary (if observed), and regressionAssertion.',
-          ...selfBootLines,
-        ].join('\n'),
-        allowedTools: opts.toolBus.getToolDefinitions('poc_verifier', false).map((t) => t.name),
-        tools: opts.toolBus.getToolDefinitions('poc_verifier', false),
-        workspacePath: opts.repoRoot,
-        workspaceMode: 'readonly',
-      });
-
-      let loopRes: AgentLoopResult;
-      try {
-        loopRes = await runAgentLoop({
-        session,
-        initialInput: `Verify this ticket strictly inside the sandbox and call submit_verification_result:\n\n${JSON.stringify(ticket, null, 2)}`,
-        toolBus: opts.toolBus,
-        toolContext: {
-          repoRoot: opts.repoRoot,
-          runStore: opts.runStore,
-          units: opts.units,
-          agentId,
-          agentName,
-          role: 'poc_verifier',
-          isRoot: false,
-          router: opts.router,
-          coordinator: opts.coordinator,
-          sandboxSession: opts.sandboxSession,
-          proxyClient,
-          maxRaceConcurrency: opts.config.sandbox.raceBurst.maxConcurrency,
-          verificationTicket: ticket,
-        },
-        router: opts.router,
-        maxTurns: resolveMaxTurnsForRole(opts.config.budget, 'poc_verifier'),
-        maxBudgetUsd: null,
-        maxWallClockSec: opts.config.budget.maxWallClockSecPerAgent,
-        submitGraceTurns: opts.config.budget.submitGraceTurns,
-        retryConfig: () => opts.router.config.retry,
-        eventBus: opts.eventBus,
-        runId: opts.runId,
-        });
-      } finally {
-        await session.close();
-      }
-
-      const recorded = opts.runStore
-        .listVerifications()
-        .find((v) => v.ticketId === ticket.ticketId);
-      if (recorded) {
-        const updated = applyVerificationResult(opts.runStore, finding, recorded);
-        if (updated.state === 'DynamicallyVerified') verified += 1;
-        else if (updated.state === 'RuledOut') ruledOut += 1;
-        else staticOnly += 1;
-        opts.coordinator.setStatus(agentId, 'completed', recorded.outcome);
-      } else {
-        opts.runStore.saveFinding({
-          ...finding,
-          state: finding.state === 'NeedsConfirmation' ? 'NeedsConfirmation' : 'StaticOnlyConfirmed',
-          confidence: finding.state === 'NeedsConfirmation' ? finding.confidence : 'medium',
-          verificationSummary: `verifier_incomplete: ${loopRes.stopReason}`,
-          updatedAt: new Date().toISOString(),
-        });
-        staticOnly += 1;
-        opts.coordinator.setStatus(agentId, 'failed', 'no verification result submitted');
-      }
-    } catch (err) {
-      if (err instanceof VerifierUnavailableError) {
-        verifierUnavailable = true;
-        opts.runStore.saveFinding({
-          ...finding,
-          state: 'StaticOnlyConfirmed',
-          confidence: 'medium',
-          verificationSummary: `verifier_unavailable: ${err.message}`,
-          updatedAt: new Date().toISOString(),
-        });
-        opts.runStore.recordCoverage({
-          surface: `${finding.callChain[0]?.file ?? finding.id}:dynamic_verification`,
-          riskArea: finding.category,
-          outcome: 'needs_follow_up',
-          evidence: `sandbox_verifier unavailable (${err.triedModels.join(', ')}); strictZoneIsolation prevented cloud fallback`,
-          agentName: 'runtime',
-          source: 'machine_observed',
-        });
-        staticOnly += 1;
-        opts.coordinator.setStatus(agentId, 'failed', 'VerifierUnavailableError');
-      } else {
-        opts.runStore.saveFinding({
-          ...finding,
-          state: 'StaticOnlyConfirmed',
-          confidence: 'medium',
-          verificationSummary: `verifier_error: ${err instanceof Error ? err.message : String(err)}`,
-          updatedAt: new Date().toISOString(),
-        });
-        staticOnly += 1;
-        opts.coordinator.setStatus(agentId, 'failed', err instanceof Error ? err.message : String(err));
-      }
-    }
+    opts.coordinator.setStatus(agentId, outcome.status, outcome.summary);
+    if (outcome.status === 'stopped') break;
   }
 
   return { verified, ruledOut, staticOnly };

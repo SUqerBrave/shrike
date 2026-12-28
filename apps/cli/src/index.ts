@@ -4,12 +4,14 @@ import { runAuthCommand, runLoginCommand, runLogoutCommand } from './commands/au
 import { runBenchCommand } from './commands/bench';
 import { runBriefCommand } from './commands/brief';
 import { runConfirmCommand } from './commands/confirm';
+import { runContinueCommand } from './commands/continue';
 import { runDoctor } from './commands/doctor';
 import { runInit } from './commands/init';
 import { runModelsCommand } from './commands/models';
 import { runPatchCommand } from './commands/patch';
 import { runResumeCommand } from './commands/resume';
 import { runRouterCommand } from './commands/router';
+import { runStatsCommand } from './commands/stats';
 import { runTuiCommand } from './commands/tui';
 
 function printHelp(): void {
@@ -30,7 +32,9 @@ Usage:
   shrike audit -t <target-path> [-t <live-url>] [--brief <file>] [--entry <spec>] [--scope auto|diff|full] [--mode quick|standard|deep] [--force-deep] [--verify auto|dynamic|static-only] [--patch] [--no-tui] [-n] [--fail-on high|medium] [--format md,json,sarif]
   shrike bench list|run|import|compare [options]
   shrike confirm <run-id> [--runs-dir <dir>] [--set <id>=protected|unprotected[:evidence]]
-  shrike resume [run-id] [--runs-dir <dir>] [--verify auto|dynamic|static-only] [--patch]
+  shrike stats [run-id] [--runs-dir <dir>] [--json]
+  shrike resume [run-id] [--max-budget <usd>] [--runs-dir <dir>] [--verify auto|dynamic|static-only] [--patch]
+  shrike continue [run-id] <agent-id> [--extra-turns <n>] [--prompt <text>] [--max-budget <usd>] [--runs-dir <dir>]
   shrike patch list <run-id> [--runs-dir <dir>] [--status approved|withheld]
   shrike patch diff <run-id> <finding-id> [--runs-dir <dir>]
   shrike patch apply <run-id> <finding-id> [--runs-dir <dir>] [--repo <path>] [--dry-run]
@@ -80,8 +84,12 @@ async function main(): Promise<number> {
       return await runBenchCommand(args.slice(1));
     case 'confirm':
       return await runConfirmCommand(args.slice(1));
+    case 'stats':
+      return runStatsCommand(args.slice(1));
     case 'resume':
       return await runResumeCommand(args.slice(1));
+    case 'continue':
+      return await runContinueCommand(args.slice(1));
     case 'patch':
       return await runPatchCommand(args.slice(1));
     default:
