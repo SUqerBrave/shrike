@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { runContinueCommand } from '../apps/cli/src/commands/continue';
 import { continueAgent, runAgentLoop } from '../packages/core/src';
 import { ToolBus } from '../packages/mcp-server/src';
-import { ModelRouter, type AgentHistoryEntry, type AgentInputMessage, type AgentSession, type AgentTurnEvent } from '../packages/router/src';
+import { ModelRouter, serializeShrikeConfigYaml, type AgentHistoryEntry, type AgentInputMessage, type AgentSession, type AgentTurnEvent } from '../packages/router/src';
 import { ShrikeConfigSchema, type AuditBrief, type AuditUnit } from '../packages/schema/src';
 import { RunStore } from '../packages/store/src';
 
@@ -77,7 +78,7 @@ function makeMockSession(opts: {
       history.push({ role: 'user', content: JSON.stringify(input) } as unknown as AgentHistoryEntry);
       const step = opts.script[idx++] ?? { text: 'done' };
       if (step.text) {
-        yield { type: 'assistant_text_delta', payload: { text: step.text }, timestampMs: Date.now() } as unknown as AgentTurnEvent;
+        yield { type: 'text_delta', payload: { text: step.text }, timestampMs: Date.now() };
       }
       for (const tc of step.toolCalls ?? []) {
         yield {
@@ -120,7 +121,7 @@ describe('agent checkpoint and continueAgent', () => {
     store.close();
   });
 
-  test('continueAgent resumes from saved checkpoint with imported history and completes', async () => {
+  async function createPausedRun() {
     const runsDir = makeTempDir('shrike-cont-runs-');
     const repoDir = makeTempDir('shrike-cont-repo-');
     const runId = 'run-continue-1';
@@ -232,7 +233,72 @@ describe('agent checkpoint and continueAgent', () => {
     expect((cp!.pendingInput as { role: string }).role).toBe('tool_result');
     store.close();
 
-    // Step 2: Continue agent from checkpoint
+    return { runId, agentId, runsDir, config, toolBus };
+  }
+
+  test('a failed send preserves the exact pending result and a text completion clears it', async () => {
+    const opts = await createPausedRun();
+    const router = new ModelRouter(opts.config);
+    const session = makeMockSession({ script: [] });
+    let attempted: AgentInputMessage | undefined;
+    session.send = async function* (input) {
+      attempted = input;
+      yield { type: 'error', payload: { message: 'queue timeout', queueTimeout: true }, timestampMs: Date.now() };
+    };
+    router.spawnForRole = async () => session;
+    const failed = await continueAgent({ ...opts, router });
+    expect(failed.stopReason).toBe('error');
+    const store = RunStore.openExisting(opts.runsDir, opts.runId);
+    try {
+      expect(attempted?.role).toBe('tool_result');
+      expect(store.loadAgentCheckpoint(opts.agentId)?.pendingInput).toEqual(attempted);
+      router.spawnForRole = async () => makeMockSession({ script: [{ text: 'done' }] });
+      const result = await continueAgent({ ...opts, router });
+      expect(result.stopReason).toBe('done_no_tools');
+      expect(store.loadAgentCheckpoint(opts.agentId)).toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
+  test('a managed runtime without history import rejects continuation before sending', async () => {
+    const opts = await createPausedRun();
+    const session = makeMockSession({ script: [] });
+    delete session.importHistory;
+    const send = spyOn(session, 'send');
+    const close = spyOn(session, 'close');
+    const router = new ModelRouter(opts.config, {
+      openai_compat: {
+        kind: 'openai_compat',
+        async healthCheck() { return { ok: true, latencyMs: 1 }; },
+        async spawnSession() { return session; },
+      },
+    });
+    await expect(continueAgent({ ...opts, router })).rejects.toThrow('does not support history import');
+    expect(send).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  test('continue CLI returns partial status when another agent remains unfinished', async () => {
+    const { runsDir, runId, agentId, config } = await createPausedRun();
+    const path = join(runsDir, 'config.yml');
+    writeFileSync(path, serializeShrikeConfigYaml(config));
+    const store = RunStore.openExisting(runsDir, runId);
+    store.saveAgent({
+      agentId: 'other', parentId: 'root', name: 'other', role: 'sast_triage',
+      status: 'failed', updatedAt: new Date().toISOString(),
+    });
+    store.close();
+    const spawn = spyOn(ModelRouter.prototype, 'spawnForRole').mockResolvedValue(makeMockSession({ script: [] }));
+    try {
+      expect(await runContinueCommand([runId, agentId, '--config', path, '--runs-dir', runsDir])).toBe(3);
+    } finally {
+      spawn.mockRestore();
+    }
+  });
+
+  test('continueAgent resumes from saved checkpoint with imported history and completes', async () => {
+    const { runId, agentId, runsDir, config, toolBus } = await createPausedRun();
     let importedCount = 0;
     let firstResumedInput: AgentInputMessage | undefined;
     const resumeRouter = new ModelRouter(config);

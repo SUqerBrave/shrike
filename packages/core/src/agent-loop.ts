@@ -111,7 +111,10 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
   let effectiveMaxTurns = opts.maxTurns;
   let graceUsed = 0;
   const maxGrace = opts.submitGraceTurns ?? 2;
-  let inFlightInput: AgentInputMessage | undefined;
+  const complete = (stopReason: 'done_no_tools' | 'completed_by_tool'): AgentLoopResult => {
+    opts.toolContext.runStore.deleteAgentCheckpoint(opts.toolContext.agentId);
+    return { turns, completed: true, finalText, stopReason };
+  };
   const persistCheckpoint = (stopReason?: string) => {
     try {
       const history = opts.session.exportHistory?.();
@@ -121,7 +124,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
         turn: turns,
         stopReason,
         history: [...history],
-        pendingInput: pendingInputs[0] ?? inFlightInput,
+        pendingInput: pendingInputs[0],
       });
     } catch {
       // Checkpoint persistence is best-effort and must not abort the audit loop.
@@ -258,8 +261,8 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
       }
     }
 
-    const inputToSend = pendingInputs.shift()!;
-    inFlightInput = inputToSend;
+    // Keep the input available for checkpointing until the runtime accepts the turn.
+    const inputToSend = pendingInputs[0]!;
     opts.toolContext.runStore.appendMessage(opts.toolContext.agentId, inputToSend.role, inputToSend);
 
     const recoveredTurn = await recovery.run(inputToSend);
@@ -278,7 +281,6 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
         error: recoveredTurn.error ?? 'cancelled',
       };
     }
-    inFlightInput = undefined;
     const toolCalls = recoveredTurn.toolCalls;
     const turnText = recoveredTurn.text;
     const turnError = recoveredTurn.error;
@@ -305,14 +307,10 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
       };
     }
 
+    pendingInputs.shift();
     if (toolCalls.length === 0) {
       if (pendingInputs.length > 0) continue;
-      return {
-        turns,
-        completed: true,
-        finalText,
-        stopReason: 'done_no_tools',
-      };
+      return complete('done_no_tools');
     }
 
     let finishedByTool = false;
@@ -468,15 +466,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
       });
     }
 
-    if (finishedByTool) {
-      opts.toolContext.runStore.deleteAgentCheckpoint(opts.toolContext.agentId);
-      return {
-        turns,
-        completed: true,
-        finalText,
-        stopReason: 'completed_by_tool',
-      };
-    }
+    if (finishedByTool) return complete('completed_by_tool');
     persistCheckpoint();
   }
 

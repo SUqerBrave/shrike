@@ -64,7 +64,7 @@ export async function runContinueCommand(args: string[]): Promise<number> {
     console.log(`  Run dir:   ${res.runDir}`);
     console.log(`  Findings:  ${res.findings.length}`);
     if (res.error) console.log(`  Error:     ${res.error}`);
-    return res.completed ? 0 : 1;
+    return res.exitCode;
   } catch (err) {
     console.error(`shrike continue failed: ${err instanceof Error ? err.message : String(err)}`);
     return 1;

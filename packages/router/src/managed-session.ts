@@ -1,7 +1,6 @@
 import { rateFeedback, type RatePolicy, type SlotRelease } from './provider-governor';
 import type { ProviderConfig } from '@shrike/schema';
 import type {
-  AgentHistoryEntry,
   AgentInputMessage,
   AgentSession,
   AgentSessionRecovery,
@@ -84,12 +83,12 @@ export class ManagedAgentSession implements AgentSession {
     return this.currentCredentialId;
   }
 
-  exportHistory(): readonly AgentHistoryEntry[] {
-    return this.current.exportHistory?.() ?? [];
+  get exportHistory(): AgentSession['exportHistory'] {
+    return this.current.exportHistory?.bind(this.current);
   }
 
-  importHistory(history: readonly AgentHistoryEntry[]): void {
-    this.current.importHistory?.(history);
+  get importHistory(): AgentSession['importHistory'] {
+    return this.current.importHistory?.bind(this.current);
   }
 
   async *send(input: AgentInputMessage, onResponse?: ResponseObserver, deadlineMs = Infinity, options?: SendOptions): AsyncIterable<AgentTurnEvent> {
