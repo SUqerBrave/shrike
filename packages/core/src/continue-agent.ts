@@ -1,7 +1,8 @@
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { ToolBus } from '@shrike/mcp-server';
 import { renderAuditorSystemPrompt, type SkillName } from '@shrike/prompts';
 import type { AgentHistoryEntry, AgentInputMessage, ModelRouter } from '@shrike/router';
+import { DockerSandboxSession, ShrikeProxyClient, type SandboxSession } from '@shrike/sandbox';
 import type { Finding, ModelRole, RunMetadata, ShrikeConfig } from '@shrike/schema';
 import { RunStore } from '@shrike/store';
 import { runAgentLoop, type AgentLoopResult } from './agent-loop';
@@ -11,7 +12,7 @@ import { finalizeReports, ledgerDelta, safeRunMetadata, writeReports } from './r
 import { RunControl } from './run-control';
 import { continueRunLog } from './run-log';
 import { reportExitCode, summarizeRun } from './run-result';
-import { buildVerifierSystemPrompt } from './verifier';
+import { buildVerifierSystemPrompt, ensureSharedSandboxEnv } from './verifier';
 
 export interface ContinueAgentOptions {
   readonly runId: string;
@@ -27,6 +28,7 @@ export interface ContinueAgentOptions {
   readonly control?: RunControl;
   readonly eventBus?: ShrikeEventBus;
   readonly toolBus?: ToolBus;
+  readonly skipFinalizeRoot?: boolean;
 }
 
 export interface ContinueAgentResult {
@@ -175,7 +177,9 @@ export async function continueAgent(opts: ContinueAgentOptions): Promise<Continu
       `Focus on finishing unverified leads, call submit_finding for confirmed issues, and finish with agent_finish.` +
       `${existingSummary}${userNote}`;
 
-    coordinator.setStatus('root', 'running', `Continuing ${task.agentId}`);
+    if (!opts.skipFinalizeRoot) {
+      coordinator.setStatus('root', 'running', `Continuing ${task.agentId}`);
+    }
     coordinator.setStatus(task.agentId, 'running', `Continuing from turn ${checkpoint.turn}`);
     runStore.updateTaskStatus(task.taskId, 'running', { incrementAttempt: true });
     eventBus.emit({
@@ -215,6 +219,27 @@ export async function continueAgent(opts: ContinueAgentOptions): Promise<Continu
       }
     }
 
+    let sandboxSession: SandboxSession | undefined;
+    let proxyClient: ShrikeProxyClient | undefined;
+    if (task.role === 'poc_verifier') {
+      try {
+        sandboxSession = await DockerSandboxSession.start({
+          runId: opts.runId,
+          repoRoot: absTarget,
+          workDir: join(runStore.runDir, 'verifications'),
+          config: opts.config.sandbox,
+        });
+        await ensureSharedSandboxEnv(sandboxSession, opts.runId);
+        const endpoint = await sandboxSession.getProxyEndpoint();
+        if (endpoint) {
+          proxyClient = new ShrikeProxyClient(endpoint.controlUrl);
+          await proxyClient.waitUntilReady(5000);
+        }
+      } catch {
+        // Proceed without sandbox if Docker is unavailable; tool calls will report clearly.
+      }
+    }
+
     let loopRes: AgentLoopResult;
     try {
       loopRes = await runAgentLoop({
@@ -237,6 +262,8 @@ export async function continueAgent(opts: ContinueAgentOptions): Promise<Continu
           isRoot: false,
           router: opts.router,
           coordinator,
+          sandboxSession,
+          proxyClient,
         },
         router: opts.router,
         maxTurns: checkpoint.turn + extraTurns,
@@ -250,6 +277,7 @@ export async function continueAgent(opts: ContinueAgentOptions): Promise<Continu
       });
     } finally {
       await session.close();
+      await sandboxSession?.teardown();
     }
 
     const nextAgentStatus = loopRes.completed ? 'completed' : control.reason ? 'stopped' : 'failed';
@@ -265,6 +293,25 @@ export async function continueAgent(opts: ContinueAgentOptions): Promise<Continu
       spentUsd: control.spentUsd,
       updatedAt: new Date().toISOString(),
     };
+    if (opts.skipFinalizeRoot) {
+      const currentFindings = runStore.listFindings();
+      runStore.saveRunMetadata({ ...updatedMeta, status: 'running' });
+      const exitCode = reportExitCode(updatedMeta, currentFindings, opts.config.reporting.defaultFailOn);
+      return {
+        runId: opts.runId,
+        runDir: runStore.runDir,
+        agentId: task.agentId,
+        previousTurn: checkpoint.turn,
+        finalTurn: loopRes.turns,
+        completed: loopRes.completed,
+        stopReason: loopRes.stopReason,
+        error: loopRes.error,
+        findings: currentFindings,
+        meta: updatedMeta,
+        exitCode,
+      };
+    }
+
     const { findings: finalFindings, meta: enrichedMeta } = writeReports(runStore, updatedMeta, {
       costLedger: ledgerDelta(priorCosts, opts.router.ledger.snapshot()),
     });

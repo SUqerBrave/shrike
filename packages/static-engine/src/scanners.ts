@@ -262,6 +262,28 @@ export function resolveOpengrepRules(
   return override?.trim() || [userDir, systemDir].find(hasOpengrepRules) || 'auto';
 }
 
+const OPENGREP_NON_RULE_DIRS = new Set(['stats', 'scripts', 'problem-based-packs', 'ai']);
+
+export function resolveOpengrepConfigs(rulesDir: string): string[] {
+  if (rulesDir === 'auto') return ['auto'];
+  try {
+    const entries = readdirSync(rulesDir, { withFileTypes: true });
+    // Full opengrep-rules / semgrep-rules clones contain non-rule YAML files at root/.github/stats.
+    // Pass only valid rule subdirectories as --config arguments so opengrep skips them cleanly.
+    const hasRepoNoise = entries.some(
+      (e) => e.name === '.github' || e.name === 'stats' || e.name === '.pre-commit-config.yaml',
+    );
+    if (!hasRepoNoise) return [rulesDir];
+    const subdirs = entries
+      .filter((e) => e.isDirectory() && !e.name.startsWith('.') && !OPENGREP_NON_RULE_DIRS.has(e.name))
+      .map((e) => join(rulesDir, e.name))
+      .filter(hasOpengrepRules);
+    return subdirs.length > 0 ? subdirs : [rulesDir];
+  } catch {
+    return [rulesDir];
+  }
+}
+
 export async function runOpengrep(
   targetPath: string,
   enabled: boolean,
@@ -282,8 +304,9 @@ export async function runOpengrep(
     };
   }
   const rulesDir = resolveOpengrepRules();
+  const configArgs = resolveOpengrepConfigs(rulesDir).flatMap((cfg) => ['--config', cfg]);
   const proc = Bun.spawn(
-    [bin, 'scan', '--config', rulesDir, '--taint-intrafile', '--json', targetPath],
+    [bin, 'scan', ...configArgs, '--taint-intrafile', '--json', targetPath],
     { stdout: 'pipe', stderr: 'pipe' },
   );
   const [stdout, stderr, code] = await Promise.all([

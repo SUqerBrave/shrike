@@ -230,8 +230,9 @@ export const DispatchConfigSchema = z.object({
   enabled: z.boolean().default(true),
   maxDelegationDepth: z.number().int().min(0).max(6).default(2),
   maxDynamicTasksPerRun: z.number().int().min(0).max(200).default(24),
-  maxConcurrentVerifiers: z.number().int().min(1).max(16).default(2),
+  maxConcurrentVerifiers: z.number().int().min(1).max(16).default(3),
   autoVerifyStaticConfirmed: z.boolean().default(true),
+  autoVerifyHighValueNeedsConfirmation: z.boolean().default(true),
 });
 export type DispatchConfig = z.infer<typeof DispatchConfigSchema>;
 

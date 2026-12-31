@@ -14,6 +14,7 @@ export const SLASH_COMMANDS: readonly SlashCommandDef[] = [
   { name: '/resume', args: '[ID]', description: '恢复会话视图或选择历史记录' },
   { name: '/continue', args: '[turns] [提示]', description: '从断点续跑当前选中的失败/未完成子 Agent（默认 +30 轮）' },
   { name: '/sessions', args: '[搜索词]', description: '浏览已保存的会话与运行日志' },
+  { name: '/stats', description: '查看当前或历史 Run 的 Token 用量与预估成本明细' },
   { name: '/models', description: '打开 Model Hub 悬浮窗（7 角色 / Provider / 预设，快捷键 Ctrl+P）' },
   { name: '/discover', description: '实时从各 Provider /models 接口拉取真实可用模型列表' },
   { name: '/findings', description: '打开缺陷与前置条件确认窗（快捷键 Ctrl+O）' },

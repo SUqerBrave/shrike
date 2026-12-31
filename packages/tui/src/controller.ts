@@ -405,16 +405,54 @@ export class TuiController {
       const selectedId = state.findings[state.selectedFindingIdx]?.id;
       const findings = store.listFindings();
       const preconditions = store.listPreconditions();
+      const verificationsByFinding: Record<string, NonNullable<TuiState['verificationsByFinding']>[string]> = {};
+      try {
+        for (const v of store.listVerifications()) {
+          verificationsByFinding[v.findingId] = v;
+        }
+      } catch {
+        // Older runs or in-flight writes may not have readable verification rows yet.
+      }
       const index = Math.max(0, findings.findIndex(f => f.id === selectedId));
       const selected = findings[index];
       const diff = selected ? store.loadPatchDiff(selected.id) : null;
       state.findings = findings;
+      state.verificationsByFinding = verificationsByFinding;
       state.preconditions = preconditions;
       state.selectedFindingIdx = index;
       state.selectedPreconditionIdx = Math.min(state.selectedPreconditionIdx, Math.max(0, preconditions.length - 1));
       state.patchDiffPreview = diff ?? '';
       state.findingsError = undefined;
     } catch (err) {
+      // Fallback to atomic JSON artifacts on disk when SQLite is temporarily busy/unreadable.
+      try {
+        const runDir = join(root, state.currentRunId);
+        const findingsDir = join(runDir, 'findings');
+        if (existsSync(findingsDir)) {
+          const files = readdirSync(findingsDir).filter((f) => f.endsWith('.json')).sort();
+          const findings = files.map((f) => JSON.parse(readFileSync(join(findingsDir, f), 'utf8')) as TuiState['findings'][number]);
+          const verificationsByFinding: Record<string, NonNullable<TuiState['verificationsByFinding']>[string]> = {};
+          const verDir = join(runDir, 'verifications');
+          if (existsSync(verDir)) {
+            for (const sub of readdirSync(verDir)) {
+              const resPath = join(verDir, sub, 'result.json');
+              if (existsSync(resPath)) {
+                try {
+                  const v = JSON.parse(readFileSync(resPath, 'utf8')) as NonNullable<TuiState['verificationsByFinding']>[string];
+                  if (v?.findingId) verificationsByFinding[v.findingId] = v;
+                } catch {}
+              }
+            }
+          }
+          state.findings = findings;
+          state.verificationsByFinding = verificationsByFinding;
+          state.selectedFindingIdx = Math.min(state.selectedFindingIdx, Math.max(0, findings.length - 1));
+          state.findingsError = undefined;
+          return;
+        }
+      } catch {
+        // Fall through to report the original SQLite error.
+      }
       state.findingsError = err instanceof Error ? err.message : String(err);
     } finally {
       store?.close();
@@ -732,6 +770,9 @@ export class TuiController {
     this.activeAudit = controller;
     this.state.auditRunning = true;
     this.state.currentStage = 'audit';
+    if (!this.state.stats.startedAtMs) {
+      this.state.stats.startedAtMs = Date.now();
+    }
     this.notify();
 
     let completedCount = 0;
@@ -770,6 +811,7 @@ export class TuiController {
                 prompt,
                 signal: controller.signal,
                 eventBus: this.eventBus,
+                skipFinalizeRoot: checkpointTargets.length > 1 || needsResumeRun,
               });
               this.state.lastAuditExitCode = res.exitCode;
               if (res.completed) completedCount += 1;
@@ -842,6 +884,54 @@ export class TuiController {
       if (this.activeAudit === controller) this.activeAudit = undefined;
       this.notify();
     }
+  }
+
+  private showTokenStats(): void {
+    const { inputTokens, outputTokens, cacheReadTokens, estimatedUsd } = this.state.stats;
+    const total = inputTokens + outputTokens;
+    const cachePct = inputTokens > 0 ? ((cacheReadTokens / inputTokens) * 100).toFixed(1) : '0.0';
+    const fmt = (n: number) =>
+      n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 1_000 ? `${(n / 1_000).toFixed(1)}K` : String(n);
+    const lines: string[] = [
+      `Run: ${this.state.currentRunId ?? '(live / none)'}`,
+      `Total: ${fmt(total)} tokens (in ${fmt(inputTokens)} / out ${fmt(outputTokens)} / cache ${fmt(cacheReadTokens)}, ${cachePct}% hit)`,
+      `Estimated cost: $${estimatedUsd.toFixed(4)}`,
+    ];
+
+    const byRole = new Map<string, { inTok: number; outTok: number; cacheTok: number; count: number }>();
+    for (const a of this.state.agents) {
+      if (a.inputTokens + a.outputTokens === 0) continue;
+      const cur = byRole.get(a.role) ?? { inTok: 0, outTok: 0, cacheTok: 0, count: 0 };
+      cur.inTok += a.inputTokens;
+      cur.outTok += a.outputTokens;
+      cur.cacheTok += a.cacheReadTokens;
+      cur.count += 1;
+      byRole.set(a.role, cur);
+    }
+    if (byRole.size > 0) {
+      lines.push('', 'By role:');
+      for (const [role, s] of [...byRole.entries()].sort((x, y) => (y[1].inTok + y[1].outTok) - (x[1].inTok + x[1].outTok))) {
+        const pct = s.inTok > 0 ? `${((s.cacheTok / s.inTok) * 100).toFixed(0)}%c` : '0%c';
+        lines.push(`  ${role.padEnd(16)} ${String(s.count).padStart(2)} agents · in ${fmt(s.inTok)} · out ${fmt(s.outTok)} · ${pct}`);
+      }
+    }
+
+    const topAgents = [...this.state.agents]
+      .filter((a) => a.inputTokens + a.outputTokens > 0)
+      .sort((a, b) => (b.inputTokens + b.outputTokens) - (a.inputTokens + a.outputTokens))
+      .slice(0, 8);
+    if (topAgents.length > 0) {
+      lines.push('', 'Top agents by tokens:');
+      for (const a of topAgents) {
+        const pct = a.inputTokens > 0 ? `${((a.cacheReadTokens / a.inputTokens) * 100).toFixed(0)}%c` : '0%c';
+        lines.push(`  ${a.name.slice(0, 38).padEnd(38)} in ${fmt(a.inputTokens).padStart(7)} · out ${fmt(a.outputTokens).padStart(6)} · ${pct}`);
+      }
+    }
+
+    this.state.selectedAgentId = null;
+    this.state.statusNotice = `Tokens: ${fmt(total)} (in ${fmt(inputTokens)} / out ${fmt(outputTokens)}, ${cachePct}%c) · $${estimatedUsd.toFixed(4)}`;
+    this.appendBlock('assistant', lines, 'Token Usage & Cost');
+    this.notify();
   }
 
   private async confirmSelectedPrecondition(status: 'protected' | 'unprotected'): Promise<void> {
@@ -937,6 +1027,71 @@ export class TuiController {
           } finally {
             store.close();
           }
+          // Hydrate token & cost totals from persisted events.jsonl (usage:updated) and report.json costLedger
+          const agentMap = new Map(this.state.agents.map((a) => [a.agentId, a]));
+          let totalIn = 0;
+          let totalOut = 0;
+          let totalCache = 0;
+          let totalUsd = 0;
+          try {
+            for (const ev of RunStore.readEvents(entry.dir)) {
+              if (ev.type === 'usage:updated' || ev.type === 'agent:usage') {
+                const iTok = Number(ev.inputTokens) || 0;
+                const oTok = Number(ev.outputTokens) || 0;
+                const cTok = Number(ev.cacheReadTokens) || 0;
+                const usd = Number(ev.estimatedUsd) || 0;
+                totalIn += iTok;
+                totalOut += oTok;
+                totalCache += cTok;
+                totalUsd += usd;
+                const target = typeof ev.agentId === 'string' ? agentMap.get(ev.agentId) : undefined;
+                if (target) {
+                  target.inputTokens += iTok;
+                  target.outputTokens += oTok;
+                  target.cacheReadTokens += cTok;
+                }
+              }
+            }
+          } catch {
+            // Best-effort hydration for historical views.
+          }
+          try {
+            const reportPath = join(entry.dir, 'report.json');
+            if (existsSync(reportPath)) {
+              const report = JSON.parse(readFileSync(reportPath, 'utf8')) as {
+                costLedger?: Array<{
+                  inputTokens?: number;
+                  outputTokens?: number;
+                  cacheReadTokens?: number;
+                  estimatedUsd?: number;
+                }>;
+              };
+              if (Array.isArray(report.costLedger) && report.costLedger.length > 0) {
+                let lIn = 0;
+                let lOut = 0;
+                let lCache = 0;
+                let lUsd = 0;
+                for (const row of report.costLedger) {
+                  lIn += Number(row.inputTokens) || 0;
+                  lOut += Number(row.outputTokens) || 0;
+                  lCache += Number(row.cacheReadTokens) || 0;
+                  lUsd += Number(row.estimatedUsd) || 0;
+                }
+                if (lIn + lOut >= totalIn + totalOut) {
+                  totalIn = lIn;
+                  totalOut = lOut;
+                  totalCache = lCache;
+                  totalUsd = Math.max(totalUsd, lUsd);
+                }
+              }
+            }
+          } catch {
+            // Best-effort fallback to events.jsonl totals.
+          }
+          this.state.stats.inputTokens = totalIn;
+          this.state.stats.outputTokens = totalOut;
+          this.state.stats.cacheReadTokens = totalCache;
+          this.state.stats.estimatedUsd = totalUsd;
         }
         this.state.currentStage = runStatus;
         this.refreshCurrentRunArtifacts();
@@ -1040,6 +1195,7 @@ export class TuiController {
             '/pause (Ctrl+Z)                         保存并暂停会话视图，后台任务继续',
             '/resume [ID]                            恢复会话视图或选择历史记录',
             '/continue [turns] [提示]                从断点续跑选中的失败子 Agent（默认 +30 轮）',
+            '/stats                                  查看 Token 用量与预估成本明细',
             '/sessions [搜索词]                      浏览已保存的会话与运行日志',
             '/findings (Ctrl+O)                      打开缺陷与前置条件确认',
             '/bench [run] (Ctrl+B)                   查看或运行 golden-appsec 基线',
@@ -1058,6 +1214,10 @@ export class TuiController {
         break;
       case 'continue':
         await this.continueSelectedAgent(args);
+        break;
+      case 'stats':
+      case 'cost':
+        this.showTokenStats();
         break;
       case 'logout':
         if (!args[0]) {
@@ -1341,21 +1501,58 @@ export class TuiController {
       return;
     }
     if (this.state.overlay === 'findings') {
-      if (key.name === 'escape') this.state.overlay = null;
-      else if (key.name === 'pageup' || key.name === 'pagedown') {
-        const { viewportCols, viewportRows } = this.state;
-        const { page, detailWidth } = findingLayout(this.state, viewportCols, viewportRows - 4);
-        const last = Math.max(0, findingDetailLines(this.state, detailWidth, page).length - page);
+      const { viewportCols, viewportRows } = this.state;
+      const { width, listWidth, count, page, detailWidth } = findingLayout(this.state, viewportCols, viewportRows - 4);
+      const lastScroll = () => Math.max(0, findingDetailLines(this.state, detailWidth, page).length - page);
+      const scrollDetail = (delta: number) => {
+        const last = lastScroll();
         const top = Math.min(last, this.state.findingScroll);
-        this.state.findingScroll = Math.max(0, Math.min(last, top + (key.name === 'pageup' ? -page : page)));
-      } else if (key.name === 'tab' && this.state.preconditions.length) {
-        this.state.selectedPreconditionIdx = (this.state.selectedPreconditionIdx + 1) % this.state.preconditions.length;
-      } else if ((key.name === 'up' || key.name === 'down') && this.state.findings.length) {
-        const count = this.state.findings.length;
-        const delta = key.name === 'up' ? -1 : 1;
-        this.state.selectedFindingIdx = (this.state.selectedFindingIdx + count + delta) % count;
+        this.state.findingScroll = Math.max(0, Math.min(last, top + delta));
+      };
+      const moveSelection = (delta: number) => {
+        if (!this.state.findings.length) return;
+        const total = this.state.findings.length;
+        this.state.selectedFindingIdx = (this.state.selectedFindingIdx + total + delta) % total;
         this.state.findingScroll = 0;
         this.refreshCurrentRunArtifacts();
+      };
+
+      if (key.name === 'mouse' && key.mouse) {
+        const m = key.mouse;
+        const boxLeft = Math.max(1, Math.floor((viewportCols - width) / 2) + 1);
+        const inLeftList = listWidth > 0 && m.col >= boxLeft && m.col < boxLeft + listWidth;
+        if (m.button === 'wheel_up' || m.button === 'wheel_down') {
+          if (inLeftList) moveSelection(m.button === 'wheel_up' ? -1 : 1);
+          else scrollDetail(m.button === 'wheel_up' ? -3 : 3);
+        } else if (m.button === 'left' && !m.release && inLeftList) {
+          const total = this.state.findings.length;
+          const start = Math.max(0, Math.min(this.state.selectedFindingIdx - Math.floor(count / 2), total - count));
+          const maxH = viewportRows - 4;
+          const boxHeight = Math.min(maxH, Math.max(listWidth ? Math.max(count, page) : count + page, 1) + 4 + Number(this.state.preconditions.length > 0) + Number(Boolean(this.state.statusNotice)) + Number(Boolean(this.state.findingsError)));
+          const boxTop = Math.max(1, Math.floor((viewportRows - boxHeight) / 2) + 1);
+          const listStartRow = boxTop + 3 + Number(Boolean(this.state.findingsError));
+          const clickedOffset = m.row - listStartRow;
+          if (clickedOffset >= 0 && clickedOffset < count && start + clickedOffset < total) {
+            this.state.selectedFindingIdx = start + clickedOffset;
+            this.state.findingScroll = 0;
+            this.refreshCurrentRunArtifacts();
+          }
+        }
+      } else if (key.name === 'escape') this.state.overlay = null;
+      else if (key.name === 'pageup' || key.name === 'pagedown') {
+        scrollDetail(key.name === 'pageup' ? -page : page);
+      } else if (key.char === 'j') {
+        scrollDetail(3);
+      } else if (key.char === 'k') {
+        scrollDetail(-3);
+      } else if (key.char === 'g') {
+        this.state.findingScroll = 0;
+      } else if (key.char === 'G') {
+        this.state.findingScroll = lastScroll();
+      } else if (key.name === 'tab' && this.state.preconditions.length) {
+        this.state.selectedPreconditionIdx = (this.state.selectedPreconditionIdx + 1) % this.state.preconditions.length;
+      } else if (key.name === 'up' || key.name === 'down') {
+        moveSelection(key.name === 'up' ? -1 : 1);
       } else if (key.char === 'r') {
         this.refreshCurrentRunArtifacts();
       } else if (key.char === 'p') {

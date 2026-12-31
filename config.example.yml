@@ -160,9 +160,9 @@ modelRoles:
 #    注意：每一条 fallback 必须与 primary 同属同一 policyZone
 # ------------------------------------------------------------------------------
 retry:
-  maxAttemptsPerModel: 3
+  maxAttemptsPerModel: 6
   backoffBaseMs: 1000
-  backoffMaxMs: 15000
+  backoffMaxMs: 60000
   maxWaitMs: 300000                # 请求恢复累计等待上限（毫秒）；0 表示不限
   pauseOnQuotaExhausted: true
   fallbackChains:
@@ -284,11 +284,11 @@ budget:
     brief_architect: 20
     sast_triage: 60
     auditor_deep: 90
-    poc_verifier: 80
+    poc_verifier: 120
     patch_author: 25
     patch_reviewer: 15
     smol: 15
-  maxWallClockSecPerAgent: 1800     # 单 Agent 墙钟时间熔断（秒）；null 表示不限制
+  maxWallClockSecPerAgent: null     # 单 Agent 墙钟时间熔断（秒）；null 表示仅依赖单次请求/流超时
   submitGraceTurns: 2               # 最后一轮提交校验失败时自动给予的自纠轮次
   warnThresholds: [0.8, 0.95]
 

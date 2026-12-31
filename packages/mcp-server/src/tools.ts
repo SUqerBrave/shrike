@@ -95,6 +95,7 @@ export interface ToolContext {
   readonly onRequestInvestigation?: (req: DispatchInvestigationRequest) => DispatchReceipt;
   readonly onRequestVerification?: (req: DispatchVerificationRequest) => DispatchReceipt;
   readonly autoVerifyStaticConfirmed?: boolean;
+  readonly autoVerifyHighValueNeedsConfirmation?: boolean;
   readonly defaultVerificationStrategy?: VerificationStrategy;
 }
 

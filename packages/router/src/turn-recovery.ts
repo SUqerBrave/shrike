@@ -37,10 +37,13 @@ export interface TurnRecoveryOptions {
   readonly onUsage?: (session: AgentSession, usage: UsagePayload) => void;
   readonly onNotice?: (text: string, retryAttempt?: number) => void;
   readonly onModelChanged?: (recovery: AgentSessionRecovery) => void;
+  readonly onTextDelta?: (accumulatedText: string) => void;
+  readonly onReasoningDelta?: (accumulatedReasoning: string) => void;
 }
 
 export interface TurnRecoveryResult {
   readonly text: string;
+  readonly reasoning?: string;
   readonly toolCalls: ToolCallPayload[];
   readonly error?: string;
   readonly aborted?: boolean;
@@ -73,6 +76,7 @@ export class TurnRecovery {
       if (this.aborted()) return { text: '', toolCalls: [], aborted: true };
       if (expired()) return timeout;
       let text = '';
+      let reasoning = '';
       let error: string | undefined;
       let retryable = false;
       let quotaExhausted = false;
@@ -88,8 +92,13 @@ export class TurnRecovery {
           retryAfterMs = getRetryAfterMsFromHeaders(headers);
           this.options.onResponse?.(session, responseStatus, headers);
         }, budget.deadlineMs, { retry: sent })) {
-          if (event.type === 'text_delta') text += event.payload.text;
-          else if (event.type === 'tool_call') toolCalls.push(event.payload);
+          if (event.type === 'text_delta') {
+            text += event.payload.text;
+            this.options.onTextDelta?.(text);
+          } else if (event.type === 'reasoning_delta') {
+            reasoning += event.payload.text;
+            this.options.onReasoningDelta?.(reasoning);
+          } else if (event.type === 'tool_call') toolCalls.push(event.payload);
           else if (event.type === 'tool_result') hasServerToolResults = true;
           else if (event.type === 'usage') this.options.onUsage?.(session, event.payload);
           else if (event.type === 'error') {
@@ -105,9 +114,9 @@ export class TurnRecovery {
       }
 
       sent = true;
-      if (this.aborted()) return { text, toolCalls, error, aborted: true };
+      if (this.aborted()) return { text, ...(reasoning ? { reasoning } : {}), toolCalls, error, aborted: true };
       if (!error || hasServerToolResults || isNonReplayableInputError(error, status)) {
-        return { text, toolCalls, error };
+        return { text, ...(reasoning ? { reasoning } : {}), toolCalls, error };
       }
       if (expired()) return timeout;
 

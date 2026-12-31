@@ -8,6 +8,7 @@ import type {
   PolicyZone,
   Precondition,
   ShrikeConfig,
+  VerificationResult,
 } from '@shrike/schema';
 
 export type TuiTab = 'audit' | 'models' | 'findings' | 'bench' | 'doctor';
@@ -33,7 +34,7 @@ export type TuiFocusedPane = 'agents' | 'detail' | 'composer';
 
 export interface TuiAgentLogEntry {
   ts: string;
-  kind: 'turn' | 'text' | 'tool_call' | 'tool_ok' | 'tool_err' | 'finding' | 'status';
+  kind: 'turn' | 'text' | 'reasoning' | 'tool_call' | 'tool_ok' | 'tool_err' | 'finding' | 'status';
   text: string;
 }
 
@@ -195,6 +196,7 @@ export interface TuiState {
   viewportRows: number;
   agents: TuiAgentItem[];
   findings: Finding[];
+  verificationsByFinding?: Record<string, VerificationResult>;
   selectedFindingIdx: number;
   findingScroll: number;
   findingsError?: string;

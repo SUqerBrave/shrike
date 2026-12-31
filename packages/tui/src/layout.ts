@@ -56,14 +56,48 @@ export function findingDetailLines(state: TuiState, width: number, page = findin
   section('根因', finding.rootCause);
   section('影响', finding.businessImpact);
   section('修复建议', finding.remediationAdvice);
+  if (finding.cvssScore !== undefined) {
+    section('CVSS', `${finding.cvssScore.toFixed(1)}${finding.cvssVector ? ` (${finding.cvssVector})` : ''}`);
+  }
+  if (finding.chainedFromIds?.length || finding.attackChainNote) {
+    const chainParts = [
+      finding.chainedFromIds?.length ? `串联来源: ${finding.chainedFromIds.join(' → ')} → ${finding.id}` : '',
+      finding.attackChainNote ?? '',
+    ].filter(Boolean);
+    section('攻击链', chainParts.join('\n'));
+  }
   if (finding.verificationSummary) section('验证结果', finding.verificationSummary);
+  const verification = state.verificationsByFinding?.[finding.id];
+  if (verification) {
+    section('验证结论', `${verification.outcome} · ${verification.modeUsed}\n${verification.summaryForFrontier}`);
+    if (verification.controlObserved) {
+      section('对照实验', verification.controlObserved);
+    }
+    if (verification.stateDiffSummary) {
+      section('状态差异', JSON.stringify(verification.stateDiffSummary, null, 2));
+    }
+    if (verification.regressionAssertion) {
+      section('回归断言', verification.regressionAssertion);
+    }
+    if (verification.exchangeIds.length > 0) {
+      section('抓包请求', verification.exchangeIds.join(', '));
+    }
+    if (verification.artifactPaths.length > 0) {
+      const formattedPaths = verification.artifactPaths.map((p) =>
+        p.startsWith('/workspace/work/')
+          ? p.replace('/workspace/work/', `verifications/`)
+          : p,
+      );
+      section('PoC / 产物', formattedPaths.join('\n'));
+    }
+  }
   if (state.patchDiffPreview) section('Patch diff', state.patchDiffPreview);
   return lines;
 }
 
 export function findingLayout(state: TuiState, cols: number, maxH: number) {
-  const width = Math.min(cols - 4, 148);
-  const listWidth = width >= 108 ? Math.floor(width * 0.36) : 0;
+  const width = Math.min(cols - 4, 220);
+  const listWidth = width >= 108 ? Math.min(Math.floor(width * 0.34), 68) : 0;
   // Borders, run info and section divider are fixed across pages.
   const available = maxH - 4 - Number(state.preconditions.length > 0)
     - Number(Boolean(state.statusNotice)) - Number(Boolean(state.findingsError));

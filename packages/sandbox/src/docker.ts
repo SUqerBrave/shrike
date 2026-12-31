@@ -19,6 +19,7 @@ export function buildDockerCreateArgs(spec: SandboxSpec): string[] {
   const args: string[] = [
     'run',
     '-d',
+    '--rm',
     '--init',
     '--label',
     `shrike.run-id=${spec.runId}`,

@@ -229,13 +229,17 @@ class AnthropicApiSession implements AgentSession {
     try {
       const body = JSON.stringify(payload);
       await options?.beforeRequest?.(body, this.spec.maxOutputTokens ?? 4096, controller.signal);
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'x-api-key': this.apiKey,
+        'anthropic-version': '2023-06-01',
+      };
+      if (this.providerId.startsWith('opencode') || baseUrl.includes('opencode.ai')) {
+        headers['x-opencode-session'] = this.sessionId;
+      }
       const res = await fetch(`${baseUrl}/v1/messages`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': this.apiKey,
-          'anthropic-version': '2023-06-01',
-        },
+        headers,
         body,
         signal: controller.signal,
       });

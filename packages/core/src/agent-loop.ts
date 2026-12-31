@@ -108,6 +108,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
   let warnedFinalTurn = false;
   let warnedWall70 = false;
   let warnedWall88 = false;
+  let wallGraceGranted = false;
   let effectiveMaxTurns = opts.maxTurns;
   let graceUsed = 0;
   const maxGrace = opts.submitGraceTurns ?? 2;
@@ -147,6 +148,9 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
   };
   const loopStartedMs = Date.now();
   const turnWarnThreshold = Math.max(3, Math.ceil(opts.maxTurns * 0.25));
+  let lastStreamTextMs = 0;
+  let lastStreamReasoningMs = 0;
+  const STREAM_THROTTLE_MS = 120;
   const recovery = new TurnRecovery({
     session: opts.session,
     signal,
@@ -160,6 +164,32 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
       ? loopStartedMs + opts.maxWallClockSec * 1000
       : undefined,
     onResponse: recordResponse,
+    onTextDelta: (accumulated) => {
+      const now = Date.now();
+      if (now - lastStreamTextMs < STREAM_THROTTLE_MS) return;
+      lastStreamTextMs = now;
+      opts.eventBus?.emit({
+        runId: opts.runId,
+        type: 'agent:text',
+        kind: 'text',
+        streaming: true,
+        agentId: opts.toolContext.agentId,
+        text: accumulated.slice(0, 4000),
+      });
+    },
+    onReasoningDelta: (accumulated) => {
+      const now = Date.now();
+      if (now - lastStreamReasoningMs < STREAM_THROTTLE_MS) return;
+      lastStreamReasoningMs = now;
+      opts.eventBus?.emit({
+        runId: opts.runId,
+        type: 'agent:text',
+        kind: 'reasoning',
+        streaming: true,
+        agentId: opts.toolContext.agentId,
+        text: accumulated.slice(0, 2500),
+      });
+    },
     onUsage: (session, usage) => {
       const billing = opts.router.config.providers[session.providerId]?.billing ?? 'metered_usd';
       if (billing === 'metered_usd') opts.control?.charge(usage.estimatedUsd ?? 0);
@@ -218,13 +248,30 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
       opts.maxWallClockSec > 0 &&
       Date.now() - loopStartedMs >= opts.maxWallClockSec * 1000
     ) {
-      persistCheckpoint('wall_clock_exceeded');
-      return {
-        turns,
-        completed: false,
-        finalText,
-        stopReason: 'wall_clock_exceeded',
-      };
+      if (turns > 0 && !wallGraceGranted && pendingInputs.length > 0) {
+        wallGraceGranted = true;
+        const notice =
+          '[SYSTEM] Wall-clock limit reached. This is your FINAL grace turn — do NOT run new exploration. Immediately call submit_finding / submit_verification_result for confirmed work, then call agent_finish.';
+        const next = pendingInputs[0]!;
+        if (next.role === 'user') {
+          pendingInputs[0] = { ...next, content: `${next.content}\n\n${notice}` };
+        } else if (next.role === 'tool_result') {
+          pendingInputs[0] = { ...next, content: `${next.content}\n\n${notice}` };
+        } else if (next.role === 'tool_results' && next.results.length > 0) {
+          const results = [...next.results];
+          const last = results[results.length - 1]!;
+          results[results.length - 1] = { ...last, content: `${last.content}\n\n${notice}` };
+          pendingInputs[0] = { role: 'tool_results', results };
+        }
+      } else {
+        persistCheckpoint('wall_clock_exceeded');
+        return {
+          turns,
+          completed: false,
+          finalText,
+          stopReason: 'wall_clock_exceeded',
+        };
+      }
     }
 
     await recovery.restorePrimary();
@@ -283,7 +330,18 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
     }
     const toolCalls = recoveredTurn.toolCalls;
     const turnText = recoveredTurn.text;
+    const turnReasoning = recoveredTurn.reasoning?.trim();
     const turnError = recoveredTurn.error;
+
+    if (turnReasoning) {
+      opts.eventBus?.emit({
+        runId: opts.runId,
+        type: 'agent:text',
+        kind: 'reasoning',
+        agentId: opts.toolContext.agentId,
+        text: turnReasoning.slice(0, 2500),
+      });
+    }
 
     if (turnText) {
       finalText = turnText;
@@ -292,7 +350,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
         runId: opts.runId,
         type: 'agent:text',
         agentId: opts.toolContext.agentId,
-        text: turnText.slice(0, 400),
+        text: turnText.slice(0, 4000),
       });
     }
 

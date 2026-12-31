@@ -347,6 +347,18 @@ function buildAutocompleteLines(state: TuiState, width: number): string[] {
   return roundedBox('Commands [↑/↓ Tab Enter]', innerLines, Math.min(width, 92), true);
 }
 
+function formatTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
+function formatUsd(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0) return '';
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(2)}`;
+}
+
 function buildStatusLine(state: TuiState, width: number): string {
   const dir = basename(state.targetPath) || state.targetPath;
   const deep = state.config.modelRoles.auditor_deep!;
@@ -354,9 +366,11 @@ function buildStatusLine(state: TuiState, width: number): string {
   const totalIn = state.stats.inputTokens;
   const cachePct =
     totalIn > 0 ? ` ${((state.stats.cacheReadTokens / totalIn) * 100).toFixed(0)}%c` : '';
+  const costStr = formatUsd(state.stats.estimatedUsd);
+  const costChunk = costStr ? ` ${style.yellow(costStr)}` : '';
   const tokStr =
     totalIn + state.stats.outputTokens > 0
-      ? `tok ${totalIn}+${state.stats.outputTokens}${cachePct}`
+      ? `tok ${formatTokens(totalIn)}+${formatTokens(state.stats.outputTokens)}${cachePct}${costChunk}`
       : 'tok 0';
   const dirty = state.configDirty ? style.yellow(' *unsaved') : '';
   const zone = state.config.policyZones.strictZoneIsolation
@@ -679,14 +693,17 @@ function renderFindingsOverlay(state: TuiState, cols: number, maxH: number): str
     const list = state.findings.slice(start, start + count).map((finding, offset) => {
       const excluded = finding.state === 'RuledOut';
       const high = finding.severity === 'high';
+      const verified = state.verificationsByFinding?.[finding.id]?.outcome === 'verified_reproducible';
       const severity = excluded ? '排除' : high ? 'HIGH' : 'MED ';
+      const mark = verified ? '✓' : ' ';
       const title = finding.title.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
       const rowWidth = (listWidth || width - 2) - 2;
       if (start + offset === index) {
-        return ' ' + style.selected(padRight(`› ${severity}  ${title}`, rowWidth));
+        return ' ' + style.selected(padRight(`› ${severity} ${mark} ${title}`, rowWidth));
       }
       const badge = excluded ? style.dim(severity) : high ? style.red(severity) : style.yellow(severity);
-      return ' ' + padRight(`  ${badge}  ${excluded ? style.dim(title) : title}`, rowWidth);
+      const pocBadge = verified ? style.green('✓') : ' ';
+      return ' ' + padRight(`  ${badge} ${pocBadge} ${excluded ? style.dim(title) : title}`, rowWidth);
     });
     const details = findingDetailLines(state, detailWidth, page);
     const top = Math.min(state.findingScroll, Math.max(0, details.length - page));
@@ -708,12 +725,14 @@ function renderFindingsOverlay(state: TuiState, cols: number, maxH: number): str
     lines.push(style.muted(state.auditRunning ? '  正在运行，发现记录会自动显示。' : '  当前没有发现记录。'));
   }
   const pre = state.preconditions[state.selectedPreconditionIdx];
-  if (pre) lines.push(`  前置条件 ${state.selectedPreconditionIdx + 1}/${state.preconditions.length} [${pre.status}] ${pre.statement}`);
+  if (pre) {
+    lines.push(padRight(`  前置条件 ${state.selectedPreconditionIdx + 1}/${state.preconditions.length} [${pre.status}] ${pre.statement.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')}`, width - 4));
+  }
   if (state.statusNotice) lines.push(style.yellow('  ' + state.statusNotice));
   const actions = pre ? ' · Tab 条件 · p 已保护 · u 未保护' : '';
   return roundedBox(
     `Findings (${total}) & Preconditions (${state.preconditions.length})`,
-    lines, width, true, `↑/↓ 选择 · PgUp/Dn 详情${actions} · r 刷新 · Esc`,
+    lines, width, true, `↑/↓ 选条目 · 滚轮/j/k/PgUp/Dn 滚详情${actions} · r 刷新 · Esc`,
   );
 }
 
@@ -793,20 +812,34 @@ function formatAgentLogLines(logs: readonly TuiAgentLogEntry[], maxW: number): s
         prefix = style.muted('•');
         body = style.muted(entry.text);
         break;
+      case 'reasoning':
+        prefix = style.dim('◇');
+        body = style.dim(entry.text);
+        break;
       case 'text':
       default:
         prefix = style.accent('·');
         body = entry.text;
         break;
     }
-    const wrapped = wrapText(`${body}`, Math.max(12, maxW - 13));
-    wrapped.forEach((line, idx) => {
-      if (idx === 0) {
-        out.push(` ${ts} ${prefix} ${line}`);
-      } else {
-        out.push(`            ${line}`);
+    const rawLines = entry.kind === 'text' || entry.kind === 'reasoning' ? body.split('\n') : [body];
+    let firstLine = true;
+    for (const rawLine of rawLines) {
+      if (!rawLine.trim()) {
+        if (!firstLine) out.push('');
+        firstLine = false;
+        continue;
       }
-    });
+      const wrapped = wrapText(rawLine, Math.max(12, maxW - 13));
+      for (const line of wrapped) {
+        if (firstLine) {
+          out.push(` ${ts} ${prefix} ${line}`);
+          firstLine = false;
+        } else {
+          out.push(`            ${line}`);
+        }
+      }
+    }
   }
   return out;
 }
@@ -832,7 +865,9 @@ function buildSplitAgentRows(
 
   for (const { agent, depth } of flat) {
     const indent = '  '.repeat(Math.min(depth, 4));
-    const icon = agentStatusIcon(agent.status, state.tick);
+    const effectiveStatus =
+      agent.agentId === 'root' && state.auditRunning ? 'running' : agent.status;
+    const icon = agentStatusIcon(effectiveStatus, state.tick);
     const shortName = agent.name.length > 22 ? `${agent.name.slice(0, 21)}…` : agent.name;
     const turnBadge =
       agent.turn > 0
@@ -912,13 +947,22 @@ function buildSplitAgentRows(
         }
       }
     }
-    const headerLines = [
-      ` ${agentStatusIcon(selectedAgent.status, state.tick)} ${statusLabel}  ${style.dim('model:')} ${style.cyan(selectedAgent.modelRef ?? 'spawning…')}  ${style.dim('turn:')} ${turnStr}  ${style.dim(`${elapsedSec}s`)}`,
-      ` ${style.dim('tokens:')} in=${selectedAgent.inputTokens} out=${selectedAgent.outputTokens} cache=${selectedAgent.cacheReadTokens}  ·  ${style.dim('tools:')} ${selectedAgent.toolCalls}  ·  ${style.dim('findings:')} ${selectedAgent.findingsCount}`,
-      ` ${style.dim('last:')} ${selectedAgent.lastTool ?? '-'}${selectedAgent.summary ? `  ·  ${selectedAgent.summary}` : ''}`,
-      ...dispatchHeaderLines,
-      style.border('─'.repeat(Math.max(4, rightInnerW))),
-    ];
+    const isRoot = selectedAgent.agentId === 'root';
+    const effectiveRootStatus = isRoot && state.auditRunning ? 'running' : selectedAgent.status;
+    const headerLines = isRoot
+      ? [
+          ` ${agentStatusIcon(effectiveRootStatus, state.tick)} ${effectiveRootStatus === 'running' ? style.cyan('RUNNING') : statusLabel}  ${style.dim('role:')} coordinator (max ${state.config.budget.maxConcurrentAgents} concurrent)  ${style.dim(`${elapsedSec}s`)}`,
+          ` ${style.dim('total tokens:')} in=${formatTokens(state.stats.inputTokens)} out=${formatTokens(state.stats.outputTokens)} cache=${formatTokens(state.stats.cacheReadTokens)}  ·  ${style.dim('findings:')} ${state.findings.length}`,
+          ` ${style.dim('stage:')} ${state.currentStage}${selectedAgent.summary ? `  ·  ${selectedAgent.summary}` : ''}`,
+          style.border('─'.repeat(Math.max(4, rightInnerW))),
+        ]
+      : [
+          ` ${agentStatusIcon(selectedAgent.status, state.tick)} ${statusLabel}  ${style.dim('model:')} ${style.cyan(selectedAgent.modelRef ?? 'spawning…')}  ${style.dim('turn:')} ${turnStr}  ${style.dim(`${elapsedSec}s`)}`,
+          ` ${style.dim('tokens:')} in=${formatTokens(selectedAgent.inputTokens)} out=${formatTokens(selectedAgent.outputTokens)} cache=${formatTokens(selectedAgent.cacheReadTokens)}  ·  ${style.dim('tools:')} ${selectedAgent.toolCalls}  ·  ${style.dim('findings:')} ${selectedAgent.findingsCount}`,
+          ` ${style.dim('last:')} ${selectedAgent.lastTool ?? '-'}${selectedAgent.summary ? `  ·  ${selectedAgent.summary}` : ''}`,
+          ...dispatchHeaderLines,
+          style.border('─'.repeat(Math.max(4, rightInnerW))),
+        ];
     const logH = Math.max(2, innerH - headerLines.length);
     const logLines = formatAgentLogLines(selectedAgent.logs, rightInnerW);
     const maxLogScroll = Math.max(0, logLines.length - logH);

@@ -70,6 +70,8 @@ export type ShrikeEventPayload =
   | {
       readonly type: 'agent:text';
       readonly retryAttempt?: number;
+      readonly kind?: 'text' | 'reasoning';
+      readonly streaming?: boolean;
       readonly agentId: string;
       readonly text: string;
     }

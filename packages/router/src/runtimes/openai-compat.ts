@@ -371,6 +371,9 @@ class OpenAICompatSession implements AgentSession {
     if (this.apiKey) {
       headers.Authorization = `Bearer ${this.apiKey}`;
     }
+    if (this.providerId.startsWith('opencode') || this.baseUrl.includes('opencode.ai')) {
+      headers['x-opencode-session'] = this.sessionId;
+    }
 
     const body = JSON.stringify(this.buildPayload(stream));
     await options?.beforeRequest?.(body, this.spec.maxOutputTokens ?? 4096, parentSignal);

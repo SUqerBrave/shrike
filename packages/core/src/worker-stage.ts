@@ -422,6 +422,10 @@ export async function runWorkerStage(opts: RunWorkerStageOptions): Promise<RunWo
               dispatchCfg.enabled &&
               dispatchCfg.autoVerifyStaticConfirmed &&
               allowDynamicVerification,
+            autoVerifyHighValueNeedsConfirmation:
+              dispatchCfg.enabled &&
+              dispatchCfg.autoVerifyHighValueNeedsConfirmation &&
+              allowDynamicVerification,
             defaultVerificationStrategy,
           },
           router: opts.router,

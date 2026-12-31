@@ -161,6 +161,8 @@ export async function runVerifyStage(opts: RunVerifyStageOptions): Promise<void>
       units: [...opts.units],
       control: opts.control,
       sandboxSession: deferredSandbox,
+      sandboxFactory: factory,
+      concurrency: opts.config.dispatch.maxConcurrentVerifiers,
       mode: effectiveMode,
       targetBaseUrl: effectiveTargetUrl,
       eventBus: opts.eventBus,

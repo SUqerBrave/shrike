@@ -39,10 +39,18 @@ const UpdateFindingArgsSchema = z.object({
   findingId: z.string().min(1),
   title: z.string().min(1).optional(),
   severity: FindingSeveritySchema.optional(),
+  confidence: z.enum(['high', 'medium', 'low']).optional(),
   rootCause: z.string().min(1).optional(),
+  businessImpact: z.string().min(1).optional(),
   counterevidenceChecked: z.string().min(1).optional(),
   remediationAdvice: z.string().min(1).optional(),
   suggestedPatchSnippet: z.string().optional(),
+  verificationSummary: z.string().optional(),
+  chainedFromIds: z.array(z.string().min(1)).optional(),
+  attackChainNote: z.string().min(1).optional(),
+  cvssScore: z.number().min(0).max(10).optional(),
+  cvssVector: z.string().min(1).optional(),
+  exchangeIds: z.array(z.string().min(1)).optional(),
 });
 
 const RegisterPreconditionArgsSchema = z.object({
@@ -286,11 +294,14 @@ export function createFindingTools(): Record<string, RegisteredTool> {
         });
 
         let verificationDispatch;
-        if (
+        const autoVerifyStatic =
           (finding.state === 'StaticConfirmed' || finding.state === 'QueuedForPoC') &&
-          ctx.onRequestVerification &&
-          ctx.autoVerifyStaticConfirmed !== false
-        ) {
+          ctx.autoVerifyStaticConfirmed !== false;
+        const autoVerifyHighValue =
+          finding.state === 'NeedsConfirmation' &&
+          ctx.autoVerifyHighValueNeedsConfirmation !== false &&
+          (finding.severity === 'high' || Boolean(finding.verificationHint));
+        if ((autoVerifyStatic || autoVerifyHighValue) && ctx.onRequestVerification) {
           verificationDispatch = ctx.onRequestVerification({
             findingId: finding.id,
             targetRef: surface,
@@ -395,17 +406,26 @@ export function createFindingTools(): Record<string, RegisteredTool> {
     update_finding: {
       definition: {
         name: 'update_finding',
-        description: 'Update an existing finding by findingId.',
+        description:
+          'Update an existing finding in place: chain related prerequisite findings, upgrade severity/confidence/CVSS, and attach proxy exchange IDs or verification summaries.',
         parameters: {
           type: 'object',
           properties: {
             findingId: { type: 'string' },
             title: { type: 'string' },
             severity: { type: 'string', enum: ['high', 'medium'] },
+            confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
             rootCause: { type: 'string' },
+            businessImpact: { type: 'string' },
             counterevidenceChecked: { type: 'string' },
             remediationAdvice: { type: 'string' },
             suggestedPatchSnippet: { type: 'string' },
+            verificationSummary: { type: 'string' },
+            chainedFromIds: { type: 'array', items: { type: 'string' } },
+            attackChainNote: { type: 'string' },
+            cvssScore: { type: 'number', minimum: 0, maximum: 10 },
+            cvssVector: { type: 'string' },
+            exchangeIds: { type: 'array', items: { type: 'string' } },
           },
           required: ['findingId'],
         },
@@ -414,14 +434,28 @@ export function createFindingTools(): Record<string, RegisteredTool> {
         const args = UpdateFindingArgsSchema.parse(rawArgs);
         const current = ctx.runStore.getFinding(args.findingId);
         if (!current) return { success: false, error: `Finding "${args.findingId}" not found` };
+        const mergedChains = args.chainedFromIds
+          ? Array.from(new Set([...(current.chainedFromIds ?? []), ...args.chainedFromIds.filter((id) => id !== current.id)]))
+          : current.chainedFromIds;
+        const mergedExchanges = args.exchangeIds
+          ? Array.from(new Set([...(current.exchangeIds ?? []), ...args.exchangeIds]))
+          : current.exchangeIds;
         const updated: Finding = {
           ...current,
           title: args.title ?? current.title,
           severity: args.severity ?? current.severity,
+          confidence: args.confidence ?? current.confidence,
           rootCause: args.rootCause ?? current.rootCause,
+          businessImpact: args.businessImpact ?? current.businessImpact,
           counterevidenceChecked: args.counterevidenceChecked ?? current.counterevidenceChecked,
           remediationAdvice: args.remediationAdvice ?? current.remediationAdvice,
           suggestedPatchSnippet: args.suggestedPatchSnippet ?? current.suggestedPatchSnippet,
+          verificationSummary: args.verificationSummary ?? current.verificationSummary,
+          chainedFromIds: mergedChains,
+          attackChainNote: args.attackChainNote ?? current.attackChainNote,
+          cvssScore: args.cvssScore ?? current.cvssScore,
+          cvssVector: args.cvssVector ?? current.cvssVector,
+          exchangeIds: mergedExchanges,
           updatedAt: new Date().toISOString(),
         };
         ctx.runStore.saveFinding(updated);

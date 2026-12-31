@@ -357,7 +357,7 @@ describe('OMP-style @shrike/tui helpers, composer, overlays, and Model Hub', () 
       await ctrl.executeCommand('/findings');
       await ctrl.handleKey({ name: 'up', raw: '' });
       const narrow = stripAnsi(renderFrame(ctrl.state, 80, 20));
-      expect(narrow).toContain('› MED   Example 8');
+      expect(narrow).toContain('› MED    Example 8');
       expect(narrow).toContain('详情  8/8');
       expect(narrow).toContain('调用链');
       expect(narrow).toContain('根因');
@@ -368,7 +368,7 @@ describe('OMP-style @shrike/tui helpers, composer, overlays, and Model Hub', () 
       await ctrl.handleKey({ name: 'down', raw: '' });
       const wide = stripAnsi(renderFrame(ctrl.state, 120, 24)).split('\n');
       expect(wide.some(line => /列表  1\/8.*│  详情/.test(line))).toBe(true);
-      expect(wide.some(line => /› MED   Example 1.*│  Example 1/.test(line))).toBe(true);
+      expect(wide.some(line => /› MED    Example 1.*│  Example 1/.test(line))).toBe(true);
       expect(wide.every(line => displayWidth(line) <= 120)).toBe(true);
       for (let i = 0; i < 4; i++) await ctrl.handleKey({ name: 'pagedown', raw: '' });
       expect(stripAnsi(renderFrame(ctrl.state, 120, 24))).toContain('Example fix');
@@ -512,7 +512,7 @@ describe('OMP-style @shrike/tui helpers, composer, overlays, and Model Hub', () 
 
       await ctrl.handleKey({ name: 'down', raw: '' });
       await ctrl.handleKey({ name: 'left', raw: '' });
-      expect(ctrl.state.config.retry.backoffMaxMs).toBe(14500);
+      expect(ctrl.state.config.retry.backoffMaxMs).toBe(59500);
       await ctrl.handleKey({ name: 'down', raw: '' });
       await ctrl.handleKey({ name: 'left', raw: '' });
       expect(ctrl.state.config.retry.pauseOnQuotaExhausted).toBe(false);
@@ -558,7 +558,7 @@ describe('OMP-style @shrike/tui helpers, composer, overlays, and Model Hub', () 
       expect(saved.retry).toMatchObject({
         maxAttemptsPerModel: 2,
         backoffBaseMs: 100,
-        backoffMaxMs: 14500,
+        backoffMaxMs: 59500,
         pauseOnQuotaExhausted: false,
         maxWaitMs: 295000,
       });
@@ -939,7 +939,7 @@ describe('OMP-style @shrike/tui helpers, composer, overlays, and Model Hub', () 
       }
       expect(detailFrame).toContain('mock/opus-test');
       expect(detailFrame).toContain('2/15');
-      expect(detailFrame).toContain('in=1500 out=320 cache=600');
+      expect(detailFrame).toContain('in=1.5K out=320 cache=600');
       expect(detailFrame).toContain('Checking missing ownership guard in updateOrder');
       expect(detailFrame).toContain('read_file(path=routes/order.ts)');
       expect(detailFrame).toContain('Missing IDOR check');

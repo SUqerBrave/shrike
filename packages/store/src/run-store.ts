@@ -186,7 +186,12 @@ export class RunStore {
     this.stateDir = join(this.runDir, 'state');
     this.dbPath = join(this.stateDir, 'sessions.db');
     if (options?.readonly) {
-      this.db = new Database(this.dbPath, { readonly: true });
+      // In WAL mode, SQLite fails with SQLITE_CANTOPEN when opening readonly without -shm.
+      // Use immutable=1 when no WAL/SHM sidecar files exist on disk.
+      const hasWalSidecar = existsSync(`${this.dbPath}-shm`) || existsSync(`${this.dbPath}-wal`);
+      const target = hasWalSidecar ? this.dbPath : `file:${this.dbPath}?immutable=1`;
+      this.db = new Database(target, { readonly: true });
+      this.db.exec('PRAGMA busy_timeout = 5000;');
       return;
     }
     mkdirSync(this.stateDir, { recursive: true });
@@ -195,6 +200,7 @@ export class RunStore {
     mkdirSync(join(this.runDir, 'verifications'), { recursive: true });
     mkdirSync(join(this.runDir, 'patches'), { recursive: true });
     this.db = new Database(this.dbPath);
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.initSchema();
   }
 

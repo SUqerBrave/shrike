@@ -131,13 +131,15 @@ export function buildVerifierSystemPrompt(bootHint?: InSandboxBootHint): string 
     'Environment:',
     '- Source repo is mounted read-only at /workspace/repo.',
     '- Writable scratch dir is /workspace/work.',
+    '- Shared download cache env is pre-initialized ONCE per run at /workspace/work/_shared/env.sh (CARGO_HOME, GOMODCACHE, GOCACHE, PIP_CACHE_DIR, npm_config_cache).',
     '- http_proxy/https_proxy (http://127.0.0.1:48080) is pre-configured for curl, python3, and node inside sandbox_exec.',
     'Procedure:',
-    '1. Inspect /workspace/repo (e.g. via sandbox_exec ls/cat) if needed to confirm exact routes, auth headers, payload schema, and any state/health endpoints.',
+    '1. First run `source /workspace/work/_shared/env.sh` to reuse shared download caches, and set a PER-TICKET build dir (`export CARGO_TARGET_DIR=/workspace/work/vt-<findingId>/target`) so concurrent verifiers never contend on Cargo locks or overwrite each other\'s binaries. Inspect /workspace/repo to confirm exact routes, auth headers, and payload schema.',
     '2. If targetBaseUrl is set, send real HTTP verification requests through the proxy via sandbox_exec (curl -sS -i ...) or proxy_replay. If targetBaseUrl is unset, follow the In-Sandbox Service Self-Boot instructions below.',
     '3. For race_condition tickets, use run_race_burst with host, port, structured fields (method, path, headers, body) or valid HTTP/1.1 rawHttpRequest, and concurrency (e.g. 10-20).',
     '4. Call proxy_list_requests to obtain real exchangeIds. NEVER fabricate exchangeIds.',
     '5. Call submit_verification_result with outcome ("verified_reproducible" | "blocked_by_control" | "env_blocked"), modeUsed, real exchangeIds, summaryForFrontier, stateDiffSummary (if observed), and regressionAssertion.',
+    '6. Cross-finding chaining & in-place upgrade: if your verification proves this finding chains with another existing finding (use list_findings / get_finding), call update_finding to link chainedFromIds, write attackChainNote, upgrade severity/confidence/cvssScore/cvssVector, and attach real exchangeIds.',
     ...selfBootLines,
   ].join('\n');
 }
@@ -258,11 +260,55 @@ export interface SingleVerificationOutcome {
  * Executes a single `poc_verifier` task (either linked to a Finding or an ad-hoc
  * verification hypothesis). Supports reverse investigation dispatch via `onRequestInvestigation`.
  */
+const sharedEnvBootstrapCache = new Map<string, Promise<void>>();
+
+/**
+ * Once-per-run idempotent sandbox environment bootstrap ("Build Once").
+ * Prepares shared cache/target directories and /workspace/work/_shared/env.sh so
+ * concurrent poc_verifier agents never waste turns re-configuring toolchains or
+ * rebuilding identical dependencies inside separate directories.
+ */
+export async function ensureSharedSandboxEnv(
+  sandboxSession: SandboxSession,
+  runId: string,
+): Promise<void> {
+  const existing = sharedEnvBootstrapCache.get(runId);
+  if (existing) return existing;
+
+  const task = (async () => {
+    try {
+      const cmd = [
+        'set -e',
+        'SHARED=/workspace/work/_shared',
+        'if [ ! -f "$SHARED/.ready" ]; then',
+        '  mkdir -p "$SHARED/cargo-home" "$SHARED/go-mod" "$SHARED/go-build" "$SHARED/pip-cache" "$SHARED/npm-cache"',
+        '  cat > "$SHARED/env.sh" <<\'EOF\'',
+        'export CARGO_HOME=/workspace/work/_shared/cargo-home',
+        'export GOMODCACHE=/workspace/work/_shared/go-mod',
+        'export GOCACHE=/workspace/work/_shared/go-build',
+        'export PIP_CACHE_DIR=/workspace/work/_shared/pip-cache',
+        'export npm_config_cache=/workspace/work/_shared/npm-cache',
+        'EOF',
+        '  touch "$SHARED/.ready"',
+        'fi',
+      ].join('\n');
+      await sandboxSession.exec(cmd, { timeoutSec: 30 });
+    } catch {
+      // Best-effort: unit-test mock sandboxes or offline containers continue normally.
+    }
+  })();
+
+  sharedEnvBootstrapCache.set(runId, task);
+  return task;
+}
+
 export async function runSingleVerificationTask(
   opts: RunSingleVerificationTaskOptions,
 ): Promise<SingleVerificationOutcome> {
   let proxyClient = opts.proxyClient;
   let effectiveBaseUrl = opts.targetBaseUrl;
+
+  await ensureSharedSandboxEnv(opts.sandboxSession, opts.runId);
 
   const buildTicket = (baseUrl?: string): VerificationTicket =>
     opts.finding
@@ -471,6 +517,8 @@ export async function runDynamicVerificationStage(opts: {
   toolBus: ToolBus;
   units: readonly AuditUnit[];
   sandboxSession: SandboxSession;
+  sandboxFactory?: () => Promise<SandboxSession>;
+  concurrency?: number;
   mode: VerificationMode;
   targetBaseUrl?: string;
   control?: RunControl;
@@ -493,69 +541,97 @@ export async function runDynamicVerificationStage(opts: {
     return { verified, ruledOut, staticOnly };
   }
 
-  let proxyClient: ShrikeProxyClient | undefined;
+  const requestedConcurrency = opts.concurrency ?? opts.config.dispatch.maxConcurrentVerifiers;
+  // Use multiple concurrent slots only when we have a sandboxFactory to isolate ports & proxies per slot.
+  const workerCount = opts.sandboxFactory
+    ? Math.max(1, Math.min(requestedConcurrency, candidates.length))
+    : 1;
+  let nextIdx = 0;
   let verifierUnavailable = false;
+  const extraSandboxes: SandboxSession[] = [];
 
-  for (const finding of candidates) {
-    if (opts.control?.reason) break;
-
-    if (verifierUnavailable) {
-      const preTicket = buildVerificationTicket(finding, {
-        mode: opts.mode,
-        targetBaseUrl: opts.targetBaseUrl,
-        maxConcurrency: opts.config.sandbox.raceBurst.maxConcurrency,
-        timeoutSec: opts.config.sandbox.timeoutSec,
-      });
-      opts.runStore.saveVerificationTicket(preTicket);
-      opts.runStore.saveFinding({
-        ...finding,
-        state: 'StaticOnlyConfirmed',
-        confidence: 'medium',
-        verificationSummary: 'verifier_unavailable: downgraded to static-only (no cross-zone fallback)',
-        updatedAt: new Date().toISOString(),
-      });
-      staticOnly += 1;
-      continue;
+  const runSlot = async (slotIndex: number) => {
+    let slotSandbox: SandboxSession = opts.sandboxSession;
+    let slotProxy: ShrikeProxyClient | undefined;
+    if (slotIndex > 0 && opts.sandboxFactory) {
+      try {
+        slotSandbox = await opts.sandboxFactory();
+        extraSandboxes.push(slotSandbox);
+      } catch {
+        // Fallback to skipping extra slot if Docker cannot launch another container.
+        return;
+      }
     }
 
-    const agentId = `verify-${finding.id}`;
-    const agentName = `poc_verifier@${finding.id}`;
-    opts.coordinator.register({
-      agentId,
-      parentId: 'root',
-      name: agentName,
-      role: 'poc_verifier',
-      status: 'running',
-    });
+    while (!opts.control?.reason) {
+      const idx = nextIdx++;
+      if (idx >= candidates.length) break;
+      const finding = candidates[idx]!;
 
-    const outcome = await runSingleVerificationTask({
-      runId: opts.runId,
-      repoRoot: opts.repoRoot,
-      config: opts.config,
-      router: opts.router,
-      runStore: opts.runStore,
-      coordinator: opts.coordinator,
-      toolBus: opts.toolBus,
-      units: opts.units,
-      sandboxSession: opts.sandboxSession,
-      proxyClient,
-      mode: opts.mode,
-      targetBaseUrl: opts.targetBaseUrl,
-      agentId,
-      agentName,
-      finding,
-      control: opts.control,
-      eventBus: opts.eventBus,
-    });
+      if (verifierUnavailable) {
+        const preTicket = buildVerificationTicket(finding, {
+          mode: opts.mode,
+          targetBaseUrl: opts.targetBaseUrl,
+          maxConcurrency: opts.config.sandbox.raceBurst.maxConcurrency,
+          timeoutSec: opts.config.sandbox.timeoutSec,
+        });
+        opts.runStore.saveVerificationTicket(preTicket);
+        opts.runStore.saveFinding({
+          ...finding,
+          state: 'StaticOnlyConfirmed',
+          confidence: 'medium',
+          verificationSummary: 'verifier_unavailable: downgraded to static-only (no cross-zone fallback)',
+          updatedAt: new Date().toISOString(),
+        });
+        staticOnly += 1;
+        continue;
+      }
 
-    proxyClient = outcome.proxyClient ?? proxyClient;
-    if (outcome.verifierUnavailable) verifierUnavailable = true;
-    if (outcome.classification === 'verified') verified += 1;
-    else if (outcome.classification === 'ruled_out') ruledOut += 1;
-    else if (outcome.classification === 'static_only') staticOnly += 1;
+      const agentId = `verify-${finding.id}`;
+      const agentName = `poc_verifier@${finding.id}`;
+      opts.coordinator.register({
+        agentId,
+        parentId: 'root',
+        name: agentName,
+        role: 'poc_verifier',
+        status: 'running',
+      });
 
-    opts.coordinator.setStatus(agentId, outcome.status, outcome.summary);
-    if (outcome.status === 'stopped') break;
+      const outcome = await runSingleVerificationTask({
+        runId: opts.runId,
+        repoRoot: opts.repoRoot,
+        config: opts.config,
+        router: opts.router,
+        runStore: opts.runStore,
+        coordinator: opts.coordinator,
+        toolBus: opts.toolBus,
+        units: opts.units,
+        sandboxSession: slotSandbox,
+        proxyClient: slotProxy,
+        mode: opts.mode,
+        targetBaseUrl: opts.targetBaseUrl,
+        agentId,
+        agentName,
+        finding,
+        control: opts.control,
+        eventBus: opts.eventBus,
+      });
+
+      slotProxy = outcome.proxyClient ?? slotProxy;
+      if (outcome.verifierUnavailable) verifierUnavailable = true;
+      if (outcome.classification === 'verified') verified += 1;
+      else if (outcome.classification === 'ruled_out') ruledOut += 1;
+      else if (outcome.classification === 'static_only') staticOnly += 1;
+
+      opts.coordinator.setStatus(agentId, outcome.status, outcome.summary);
+      if (outcome.status === 'stopped') break;
+    }
+  };
+
+  try {
+    await Promise.all(Array.from({ length: workerCount }, (_, slot) => runSlot(slot)));
+  } finally {
+    await Promise.all(extraSandboxes.map((s) => s.teardown().catch(() => {})));
   }
 
   return { verified, ruledOut, staticOnly };

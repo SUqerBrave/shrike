@@ -416,7 +416,7 @@ describe('Turn budgeting, list_files, explicit schema, inline countdown, and gra
   test('resolveMaxTurnsForRole returns per-role overrides from config.example.yml and falls back cleanly', () => {
     const { config } = loadConfig(EXAMPLE_CONFIG);
     expect(resolveMaxTurnsForRole(config.budget, 'auditor_deep')).toBe(90);
-    expect(resolveMaxTurnsForRole(config.budget, 'poc_verifier')).toBe(80);
+    expect(resolveMaxTurnsForRole(config.budget, 'poc_verifier')).toBe(120);
     expect(resolveMaxTurnsForRole(config.budget, 'patch_author')).toBe(25);
     expect(resolveMaxTurnsForRole(config.budget, 'patch_reviewer')).toBe(15);
     expect(resolveMaxTurnsForRole(config.budget, 'sast_triage')).toBe(60);
@@ -603,7 +603,7 @@ describe('Turn budgeting, list_files, explicit schema, inline countdown, and gra
     });
     expect(res2.completed).toBe(false);
     expect(res2.stopReason).toBe('wall_clock_exceeded');
-    expect(res2.turns).toBe(1);
+    expect(res2.turns).toBe(2);
     store2.close();
   });
 

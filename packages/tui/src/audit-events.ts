@@ -36,36 +36,42 @@ export class AuditEventView {
 
   applyEvent(ev: ShrikeEvent): void {
     switch (ev.type) {
-      case 'run:started':
+      case 'run:started': {
+        const isSameRun = Boolean(ev.runId && this.state.currentRunId === ev.runId);
         this.state.auditRunning = true;
         this.state.currentRunId = ev.runId;
-        this.state.currentStage = 'starting';
+        this.state.currentStage = isSameRun ? 'audit' : 'starting';
         this.state.splitAgentView = true;
-        this.state.agents = [];
         this.state.requestStats.clear();
         this.state.requestOffset = 0;
-        this.state.selectedAgentId = null;
-        this.state.agentListScroll = 0;
-        this.state.detailScrollOffset = 0;
-        this.state.findings = [];
-        this.state.selectedFindingIdx = 0;
-        this.state.findingScroll = 0;
-        this.state.preconditions = [];
-        this.state.selectedPreconditionIdx = 0;
-        this.state.findingsError = undefined;
-        this.state.patchDiffPreview = '';
-        this.state.stats = {
-          inputTokens: 0,
-          outputTokens: 0,
-          cacheReadTokens: 0,
-          estimatedUsd: 0,
-          startedAtMs: Date.now(),
-        };
+        if (!isSameRun) {
+          this.state.agents = [];
+          this.state.selectedAgentId = null;
+          this.state.agentListScroll = 0;
+          this.state.detailScrollOffset = 0;
+          this.state.findings = [];
+          this.state.selectedFindingIdx = 0;
+          this.state.findingScroll = 0;
+          this.state.preconditions = [];
+          this.state.selectedPreconditionIdx = 0;
+          this.state.findingsError = undefined;
+          this.state.patchDiffPreview = '';
+          this.state.stats = {
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            estimatedUsd: 0,
+            startedAtMs: Date.now(),
+          };
+        } else {
+          this.state.findingsError = undefined;
+        }
         this.appendBlock(
           'system',
           [`Run ${ev.runId} started on ${ev.targetPath} (${ev.mode}/${ev.verifyMode})`],
         );
         break;
+      }
       case 'stage:changed':
         this.state.currentStage = ev.stage;
         this.appendBlock('system', [`[${ev.stage}] ${ev.detail}`]);
@@ -164,9 +170,21 @@ export class AuditEventView {
           const agent = this.getOrCreateAgent(ev.agentId);
           this.requestStatsFor(agent?.modelRef ?? 'unknown').retries++;
         }
-        const compact = ev.text.replace(/\s+/g, ' ').trim();
-        if (compact) {
-          this.appendAgentLog(ev.agentId, 'text', compact);
+        const cleaned = ev.text.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+        if (cleaned) {
+          const isReasoning = ev.kind === 'reasoning';
+          const logKind = isReasoning ? 'reasoning' : 'text';
+          const agent = this.getOrCreateAgent(ev.agentId);
+          const lastLog = agent?.logs[agent.logs.length - 1];
+          // Update the in-flight streaming entry in place for smooth live rendering.
+          if (lastLog && lastLog.kind === logKind && (ev.streaming || cleaned.startsWith(lastLog.text.slice(0, 40)))) {
+            lastLog.text = cleaned;
+          } else {
+            this.appendAgentLog(ev.agentId, logKind, cleaned);
+          }
+          if (!ev.streaming && !isReasoning && !ev.retryAttempt && !cleaned.startsWith('[retry ')) {
+            this.appendBlock('assistant', cleaned.split('\n'), agent?.name ?? ev.agentId);
+          }
         }
         this.notify();
         break;
