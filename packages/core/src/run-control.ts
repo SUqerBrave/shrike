@@ -12,6 +12,7 @@ export class RunControl {
   private readonly controller = new AbortController();
   readonly signal: AbortSignal;
   private limit?: number | null;
+  private reserveAttempt?: () => boolean;
   private persist?: (total: number) => void;
   get limitUsd() { return this.limit; }
   private spent = 0;
@@ -71,13 +72,29 @@ export class RunControl {
     }
   }
 
-  bindAccounting(initial: number, limit: number | null, persist: (total: number) => void): () => void {
+  tryStartLlmAttempt(): boolean {
+    if (this.reason) return false;
+    if (!this.reserveAttempt || this.reserveAttempt()) return true;
+    this.controller.abort('budget_exceeded');
+    return false;
+  }
+
+  bindAccounting(
+    initial: number,
+    limit: number | null,
+    persist: (total: number) => void,
+    reserveAttempt: () => boolean,
+  ): () => void {
     if (this.persist) throw new Error('RunControl already attached to an active run');
     this.spent = Math.max(this.spent, initial);
     this.limit = this.limit ?? limit;
     if (this.limit && this.spent >= this.limit) this.controller.abort('budget_exceeded');
     this.persist = persist;
-    return () => { this.persist = undefined; };
+    this.reserveAttempt = reserveAttempt;
+    return () => {
+      this.persist = undefined;
+      this.reserveAttempt = undefined;
+    };
   }
 
   charge(usd: number): void {

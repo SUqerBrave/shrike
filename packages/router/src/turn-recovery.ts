@@ -24,6 +24,7 @@ interface RetryPolicy {
 export interface TurnRecoveryOptions {
   readonly session: AgentSession;
   readonly signal?: AbortSignal;
+  readonly beforeAttempt?: () => boolean;
   readonly retryConfig?: () => RetryConfig;
   readonly maxTransientTurnRetries?: number;
   readonly retryBackoffBaseMs?: number;
@@ -85,6 +86,9 @@ export class TurnRecovery {
       let retryAfterMs: number | undefined;
       const toolCalls: ToolCallPayload[] = [];
       const session = this.options.session;
+      if (this.options.beforeAttempt?.() === false) {
+        return { text: '', toolCalls: [], aborted: true };
+      }
 
       try {
         for await (const event of session.send(input, (responseStatus, headers) => {

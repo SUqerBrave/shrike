@@ -155,6 +155,7 @@ export async function runAuditCommand(args: string[]): Promise<number> {
     console.log(`Audit ${result.meta.status}: ${result.runId}`);
     console.log(`  Run dir:        ${result.runDir}`);
     console.log(`  Units audited:  ${result.unitsAudited}`);
+    console.log(`  LLM attempts:   ${result.meta.llmAttempts ?? 0}/${config.budget.maxLlmAttemptsPerRun ?? 'unlimited'}`);
     if (result.routingSummary) {
       console.log(
         `  Routing:        deep=${result.routingSummary.deepUnits}, triage=${result.routingSummary.triageUnits}, escalated=${result.routingSummary.escalatedUnits}`,

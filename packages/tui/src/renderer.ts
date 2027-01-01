@@ -850,8 +850,8 @@ function buildSplitAgentRows(
 ): string[] {
   const { leftW, rightW, innerH } = layout;
   const flat = flattenAgentTree(state.agents);
-  const runningCount = state.agents.filter((a) => a.status === 'running').length;
-  const totalCount = state.agents.length;
+  const workers = state.agents.filter(a => a.agentId !== 'root');
+  const runningCount = workers.filter(a => a.status === 'running').length;
 
   // Left pane: All Activity + flattened agent tree
   const leftInnerW = Math.max(10, leftW - 2);
@@ -889,7 +889,7 @@ function buildSplitAgentRows(
     leftBody.push('');
   }
   const leftTitle =
-    totalCount > 0 ? `Agents (${runningCount}/${totalCount})` : 'Audit Pipeline';
+    state.agents.length > 0 ? `运行 ${runningCount} · 任务 ${workers.length}` : 'Audit Pipeline';
   const leftBox = roundedBox(
     leftTitle,
     leftBody,

@@ -921,6 +921,7 @@ describe('OMP-style @shrike/tui helpers, composer, overlays, and Model Hub', () 
         expect(displayWidth(line)).toBeLessThanOrEqual(120);
       }
       expect(timelineFrame).toContain('Audit Timeline');
+      expect(timelineFrame).toContain('运行 1 · 任务 1');
       expect(timelineFrame).toContain('All Activity');
       expect(timelineFrame).toContain('authnz_auditor@u1');
 

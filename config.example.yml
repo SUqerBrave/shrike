@@ -278,6 +278,7 @@ sandbox:
 # ------------------------------------------------------------------------------
 budget:
   maxUsd: null                      # 仅约束 metered_usd Provider；null 表示不限制
+  maxLlmAttemptsPerRun: null        # 默认仅统计发送尝试，含重试
   maxConcurrentAgents: 5            # 最大并行子 Agent 数量（防止打爆上游 API 导致 total_timeout）
   maxTurnsPerAgent: 40              # 兜底默认值（当 maxTurnsByRole 未覆盖时使用）
   maxTurnsByRole:                   # 按角色分档配额（借鉴 Strix/Shannon）
@@ -295,7 +296,8 @@ budget:
 dispatch:
   enabled: true                     # 启用动态调查与验证派发闸门 (Follow-up Dispatch)
   maxDelegationDepth: 2             # root(0) -> auditor(1) -> follow-up/verifier(2)
-  maxDynamicTasksPerRun: 24         # 单次审计动态派生任务上限（防裂变）
+  maxAuditUnits: null               # 默认按文件分批，无总数上限
+  maxDynamicTasksPerRun: null       # 默认不限制动态任务总数
   maxConcurrentVerifiers: 2         # 并行 PoC 验证上限（避免打爆沙箱资源）
   autoVerifyStaticConfirmed: true   # submit_finding 达到 StaticConfirmed 时自动入队验证
 

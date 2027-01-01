@@ -120,7 +120,7 @@ export async function resumeAuditRun(opts: ResumeAuditOptions): Promise<ResumeAu
       if (!active) throw new Error('Cannot persist spend outside an active run');
       active = { ...active, spentUsd, updatedAt: new Date().toISOString() };
       runStore.saveRunMetadata(active);
-    });
+    }, () => runStore.reserveLlmAttempt(opts.config.budget.maxLlmAttemptsPerRun));
 
     const completedAgents = agents.filter((a) => a.status === 'completed');
     const skippedAgents = completedAgents.length;
@@ -159,7 +159,9 @@ export async function resumeAuditRun(opts: ResumeAuditOptions): Promise<ResumeAu
 
     let resumedWorkers = 0;
     if (canRecoverWorkers && auditPlan) {
-      const pendingTasks = runStore.listTasks().filter((t) => t.status !== 'completed');
+      const tasks = runStore.listTasks();
+      control.recordDynamicDispatch(tasks.filter(t => t.taskKind !== 'initial').length);
+      const pendingTasks = tasks.filter((t) => t.status !== 'completed');
       if (pendingTasks.length > 0) {
         eventBus.emit({
           type: 'stage:changed',

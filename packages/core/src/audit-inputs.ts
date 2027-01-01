@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { basename, extname, join, relative } from 'node:path';
-import type { AuditBrief, AuditUnit, CodeLocation, StaticSignal } from '@shrike/schema';
+import { basename, dirname, extname, join, relative } from 'node:path';
+import type { AuditBrief, AuditUnit, AuditUnitSibling, CodeLocation, StaticSignal } from '@shrike/schema';
 
 export function collectRepoFileList(repoRoot: string, maxFiles = 500): string[] {
   const skip = new Set([
@@ -94,6 +94,227 @@ function readSnippetLines(
   } catch {
     return { snippet: '', endLine: 1 };
   }
+}
+
+const MAX_UNIT_MIDDLEWARES = 12;
+const MAX_UNIT_CALLEES = 24;
+const MAX_UNIT_SINKS = 24;
+const MAX_UNIT_SIBLINGS = 12;
+const MAX_UNIT_RISK_HINTS = 16;
+const MAX_ROUTE_INDEX_LINES = 40;
+
+function dedupeAndCapLocations(items: readonly CodeLocation[], max: number): CodeLocation[] {
+  const seen = new Set<string>();
+  const out: CodeLocation[] = [];
+  for (const item of items) {
+    const key = `${item.file}:${item.startLine}:${item.symbol}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+function dedupeAndCapSiblings(
+  items: readonly AuditUnitSibling[],
+  max: number,
+): AuditUnitSibling[] {
+  const seen = new Set<string>();
+  const out: AuditUnitSibling[] = [];
+  for (const item of items) {
+    const key = `${item.resource}:${item.file}:${item.line}:${item.symbol}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+export function compactAuditUnit(unit: AuditUnit): AuditUnit {
+  return {
+    ...unit,
+    middlewares: dedupeAndCapLocations(unit.middlewares, MAX_UNIT_MIDDLEWARES),
+    callees: dedupeAndCapLocations(unit.callees, MAX_UNIT_CALLEES),
+    sinks: dedupeAndCapLocations(unit.sinks, MAX_UNIT_SINKS),
+    siblings: dedupeAndCapSiblings(unit.siblings, MAX_UNIT_SIBLINGS),
+    riskHints: [...new Set(unit.riskHints)].slice(0, MAX_UNIT_RISK_HINTS),
+  };
+}
+
+function mergeUnitGroup(groupKey: string, groupUnits: readonly AuditUnit[]): AuditUnit {
+  if (groupUnits.length === 1) {
+    return compactAuditUnit(groupUnits[0]!);
+  }
+  const sorted = [...groupUnits].sort((a, b) => {
+    const fc = a.entry.file.localeCompare(b.entry.file);
+    if (fc !== 0) return fc;
+    return a.entry.startLine - b.entry.startLine;
+  });
+  const first = sorted[0]!;
+  const routeLines = sorted
+    .slice(0, MAX_ROUTE_INDEX_LINES)
+    .map((u) => `- ${u.entry.symbol} (${u.entry.file}:L${u.entry.startLine})`);
+  if (sorted.length > MAX_ROUTE_INDEX_LINES) {
+    routeLines.push(`- ... (+${sorted.length - MAX_ROUTE_INDEX_LINES} more routes)`);
+  }
+
+  const langCounts = new Map<string, number>();
+  for (const u of sorted) {
+    langCounts.set(u.language, (langCounts.get(u.language) ?? 0) + 1);
+  }
+  const dominantLang =
+    [...langCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? first.language;
+
+  const lastEnd = sorted.reduce((acc, u) => Math.max(acc, u.entry.endLine), first.entry.endLine);
+  const slug =
+    groupKey === '.' ? 'root' : groupKey.replace(/[^a-zA-Z0-9]+/g, '-').toLowerCase().replace(/^-+|-+$/g, '');
+  const suffix = createHash('sha256').update(groupKey).digest('hex').slice(0, 10);
+  const unitId = `group-${slug.slice(0, 48) || 'mod'}-${suffix}`;
+
+  return {
+    unitId,
+    title: `Grouped audit: ${groupKey} (${sorted.length} entries)`,
+    language: dominantLang,
+    entry: {
+      file: first.entry.file,
+      startLine: first.entry.startLine,
+      endLine: lastEnd,
+      symbol: `${groupKey} (${sorted.length} entries)`,
+      role: 'entry',
+      snippet: routeLines.join('\n'),
+    },
+    middlewares: dedupeAndCapLocations(
+      sorted.flatMap((u) => u.middlewares),
+      MAX_UNIT_MIDDLEWARES,
+    ),
+    callees: dedupeAndCapLocations(
+      sorted.flatMap((u) => u.callees),
+      MAX_UNIT_CALLEES,
+    ),
+    sinks: dedupeAndCapLocations(
+      sorted.flatMap((u) => u.sinks),
+      MAX_UNIT_SINKS,
+    ),
+    siblings: dedupeAndCapSiblings(
+      sorted.flatMap((u) => u.siblings),
+      MAX_UNIT_SIBLINGS,
+    ),
+    riskHints: [...new Set(['grouped_route_module', ...sorted.flatMap((u) => u.riskHints)])].slice(
+      0,
+      MAX_UNIT_RISK_HINTS,
+    ),
+  };
+}
+
+export interface NormalizeAuditUnitsOptions {
+  readonly maxUnits?: number | null;
+  readonly preserveTestUnits?: boolean;
+}
+
+export interface NormalizeAuditUnitsResult {
+  readonly units: AuditUnit[];
+  readonly originalCount: number;
+  readonly grouped: boolean;
+  readonly droppedTestUnits: number;
+}
+
+export function normalizeAndCapAuditUnits(
+  units: readonly AuditUnit[],
+  opts: NormalizeAuditUnitsOptions = {},
+): NormalizeAuditUnitsResult {
+  const maxUnits = opts.maxUnits;
+  const originalCount = units.length;
+  if (units.length === 0) {
+    return { units: [], originalCount: 0, grouped: false, droppedTestUnits: 0 };
+  }
+
+  let working = [...units];
+  let droppedTestUnits = 0;
+  if (!opts.preserveTestUnits) {
+    const nonTest = working.filter(
+      (u) => !EXCLUDED_SOURCE_PATH_RE.test(u.entry.file) && !EXCLUDED_SOURCE_FILE_RE.test(u.entry.file),
+    );
+    if (nonTest.length > 0 && nonTest.length < working.length) {
+      droppedTestUnits = working.length - nonTest.length;
+      working = nonTest;
+    }
+  }
+
+  // Keep small plans at route granularity. For large plans, batch within
+  // a file without imposing a run-wide cap or truncating the route index.
+  if (working.length <= (maxUnits ?? 24)) {
+    return {
+      units: working.map(compactAuditUnit),
+      originalCount,
+      grouped: false,
+      droppedTestUnits,
+    };
+  }
+
+  // Step 1: group by entry file (keeps e.g. routes/infra.ts as 1 unit covering all 54 endpoints).
+  const byFile = new Map<string, AuditUnit[]>();
+  for (const unit of working) {
+    const key = unit.entry.file.replace(/\\/g, '/');
+    const list = byFile.get(key) ?? [];
+    list.push(unit);
+    byFile.set(key, list);
+  }
+
+  if (maxUnits == null) {
+    const batches: AuditUnit[] = [];
+    for (const [file, members] of byFile) {
+      members.sort((a, b) => a.entry.startLine - b.entry.startLine);
+      for (let i = 0; i < members.length; i += MAX_ROUTE_INDEX_LINES) {
+        const key = members.length > MAX_ROUTE_INDEX_LINES
+          ? `${file} #${i / MAX_ROUTE_INDEX_LINES + 1}`
+          : file;
+        batches.push(mergeUnitGroup(key, members.slice(i, i + MAX_ROUTE_INDEX_LINES)));
+      }
+    }
+    return { units: batches, originalCount, grouped: batches.length < working.length, droppedTestUnits };
+  }
+
+  let groupedEntries: Array<{ key: string; members: AuditUnit[] }> = [...byFile.entries()].map(
+    ([key, members]) => ({ key, members }),
+  );
+
+  // Step 2: if still over maxUnits, merge by parent directory upward until <= maxUnits or root.
+  for (let pass = 0; pass < 6 && groupedEntries.length > maxUnits; pass += 1) {
+    const byDir = new Map<string, AuditUnit[]>();
+    let changed = false;
+    for (const entry of groupedEntries) {
+      const parent = dirname(entry.key).replace(/\\/g, '/');
+      const nextKey = parent && parent !== entry.key ? parent : '.';
+      if (nextKey !== entry.key) changed = true;
+      const list = byDir.get(nextKey) ?? [];
+      list.push(...entry.members);
+      byDir.set(nextKey, list);
+    }
+    if (!changed) break;
+    groupedEntries = [...byDir.entries()].map(([key, members]) => ({ key, members }));
+  }
+
+  groupedEntries.sort((a, b) => {
+    if (b.members.length !== a.members.length) return b.members.length - a.members.length;
+    return a.key.localeCompare(b.key);
+  });
+
+  // Step 3: hard cap tail if still > maxUnits.
+  if (groupedEntries.length > maxUnits) {
+    const keep = groupedEntries.slice(0, maxUnits - 1);
+    const tailMembers = groupedEntries.slice(maxUnits - 1).flatMap((e) => e.members);
+    groupedEntries = [...keep, { key: 'other-modules', members: tailMembers }];
+  }
+
+  const merged = groupedEntries.map(({ key, members }) => mergeUnitGroup(key, members));
+  return {
+    units: merged,
+    originalCount,
+    grouped: true,
+    droppedTestUnits,
+  };
 }
 
 export function synthesizeFallbackAuditUnits(

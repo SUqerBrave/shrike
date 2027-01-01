@@ -151,9 +151,12 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
   let lastStreamTextMs = 0;
   let lastStreamReasoningMs = 0;
   const STREAM_THROTTLE_MS = 120;
+  const beforeAttempt = opts.control?.tryStartLlmAttempt.bind(opts.control) ?? opts.toolContext.beforeLlmAttempt;
+  const toolContext = { ...opts.toolContext, beforeLlmAttempt: beforeAttempt };
   const recovery = new TurnRecovery({
     session: opts.session,
     signal,
+    beforeAttempt,
     retryConfig: opts.retryConfig,
     maxTransientTurnRetries: opts.maxTransientTurnRetries,
     retryBackoffBaseMs: opts.retryBackoffBaseMs,
@@ -397,7 +400,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
         callId: call.id,
         ...(argsSummary ? { argsSummary } : {}),
       });
-      const result = await opts.toolBus.invoke(opts.toolContext, call.name, args);
+      const result = await opts.toolBus.invoke(toolContext, call.name, args);
       opts.toolContext.runStore.appendMessage(opts.toolContext.agentId, 'tool_result', {
         toolCallId: call.id,
         name: call.name,

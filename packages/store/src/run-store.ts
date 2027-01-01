@@ -212,6 +212,10 @@ export class RunStore {
         payload_json TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS llm_usage (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        attempts INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS agents (
         agent_id TEXT PRIMARY KEY,
         parent_id TEXT,
@@ -339,6 +343,21 @@ export class RunStore {
       throw new Error(`Run "${runId}" not found at ${runDir}`);
     }
     return new RunStore(runsRoot, runId);
+  }
+
+  // Each run has its own database. Reserve before sending, including across
+  // concurrent checkpoint continuations and process restarts.
+  reserveLlmAttempt(limit: number | null): boolean {
+    return this.db.query(`
+      INSERT INTO llm_usage (id, attempts) VALUES (1, 1)
+      ON CONFLICT(id) DO UPDATE SET attempts = attempts + 1
+      WHERE ? IS NULL OR attempts < ?
+    `).run(limit, limit).changes === 1;
+  }
+
+  getLlmAttempts(): number {
+    const row = this.db.query('SELECT attempts FROM llm_usage WHERE id = 1').get() as { attempts: number } | null;
+    return row?.attempts ?? 0;
   }
 
   saveRunMetadata(meta: RunMetadata): void {

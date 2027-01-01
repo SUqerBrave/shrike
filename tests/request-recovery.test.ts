@@ -540,3 +540,24 @@ describe('recovery boundaries', () => {
     }
   });
 });
+
+test('retry must reserve another attempt before sending', async () => {
+  let sends = 0;
+  let reservations = 0;
+  const recovery = new TurnRecovery({
+    session: {
+      ...textSession('mock', 'model'),
+      async *send() {
+        sends++;
+        yield { type: 'error', payload: { message: 'HTTP 500', retryable: true }, timestampMs: Date.now() };
+      },
+    },
+    retryBackoffBaseMs: 0,
+    maxTransientTurnRetries: 2,
+    beforeAttempt: () => ++reservations <= 1,
+  });
+  const result = await recovery.run({ role: 'user', content: 'test' });
+  expect(result.aborted).toBe(true);
+  expect(reservations).toBe(2);
+  expect(sends).toBe(1);
+});

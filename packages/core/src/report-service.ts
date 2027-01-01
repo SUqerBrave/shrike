@@ -47,7 +47,7 @@ function projectSnapshot(source: Record<string, unknown>) {
   return {
     effective: pick(source.effective, ['mode', 'verifyMode', 'scopeMode', 'failOn', 'formats', 'maxBudgetUsd']),
     modelRoles,
-    budget: pick(source.budget, ['maxUsd', 'maxConcurrentAgents', 'maxTurnsPerAgent', 'maxTurnsByRole',
+    budget: pick(source.budget, ['maxUsd', 'maxLlmAttemptsPerRun', 'maxConcurrentAgents', 'maxTurnsPerAgent', 'maxTurnsByRole',
       'maxWallClockSecPerAgent', 'submitGraceTurns', 'warnThresholds']),
     staticEngine: {
       ...pick(engine, ['useNativeIndexer', 'maxCallChainDepth']),
@@ -200,6 +200,7 @@ export function writeReports(store: RunStore, meta: RunMetadata, extras: ReportE
   const configSnapshot = snapshot && projectSnapshot(snapshot);
   const enrichedMeta: RunMetadata = {
     ...meta,
+    llmAttempts: store.getLlmAttempts(),
     reportVersion,
     ...(gitRevision ? { gitRevision } : {}),
     ...(configSnapshot ? { configSnapshot } : {}),

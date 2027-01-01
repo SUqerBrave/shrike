@@ -58,6 +58,24 @@ bun run shrike patch diff <run-id> <finding-id>
 bun run shrike patch apply <run-id> <finding-id> --dry-run
 ```
 
+## 任务数量与并发
+
+默认最多同时运行 5 个工作 Agent。TUI 左栏分别显示运行中的工作 Agent 数和累计注册的任务数，根协调器单独显示。新建扫描时，审计阶段的时间线会列出初始任务数。恢复已有扫描会继续使用原任务队列。
+
+默认情况下，超过 24 个入口时按文件分组，每批最多列出 40 个入口，超出部分另起一批。分组不限制任务总量。deep 模式下，每个深审单元会创建 3 到 4 个专项任务。可用 `--mode quick` 合并专项任务，检查深度会相应降低。
+
+```yaml
+budget:
+  maxConcurrentAgents: 5
+  maxLlmAttemptsPerRun: null
+  maxUsd: null
+dispatch:
+  maxAuditUnits: null
+  maxDynamicTasksPerRun: null
+```
+
+上述 `null` 表示默认不设置本地总量上限，费用可在 Provider 侧管理。已有配置显式指定的限额仍然生效。会话发送尝试次数包含重试，随运行保存到 `run.json` 的 `llmAttempts`，与 Provider 实际计费的请求数可能不同。
+
 ## 测试
 
 ```bash

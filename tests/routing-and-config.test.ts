@@ -251,6 +251,7 @@ describe('7-role static model routing optimization', () => {
         { type: 'done', payload: { finishReason: 'tool_calls', text: '' }, timestampMs: Date.now() },
       ];
     });
+    config.dispatch.maxDynamicTasksPerRun = 1;
     const resB = await runAuditPipeline({
       targetPath: repoDir,
       config,
@@ -260,7 +261,10 @@ describe('7-role static model routing optimization', () => {
     });
     expect(resB.routingSummary).toEqual({ deepUnits: 0, triageUnits: 1, escalatedUnits: 1 });
     expect(logB.some((x) => x.role === 'sast_triage')).toBe(true);
-    expect(logB.some((x) => x.role === 'auditor_deep')).toBe(true);
+    expect(logB.filter((x) => x.role === 'auditor_deep')).toHaveLength(1);
+    const deferred = JSON.parse(readFileSync(join(resB.runDir, 'state', 'needs_follow_up.json'), 'utf8'));
+    expect(deferred).toHaveLength(2);
+    expect(deferred[0].reason).toBe('budget_limit');
 
     // Case C: forceDeep skips triage entirely
     const logC: Array<{ role: string; agentId: string }> = [];
@@ -293,11 +297,20 @@ describe('7-role static model routing optimization', () => {
 describe('Config writer, presets, and OMP-style interactive shrike models CLI', () => {
   test('serializeShrikeConfigYaml round-trips cleanly and all 4 presets pass PolicyZone isolation', () => {
     const { config } = loadConfig(EXAMPLE_CONFIG);
+    expect(config.budget.maxConcurrentAgents).toBe(5);
+    expect(config.budget.maxLlmAttemptsPerRun).toBeNull();
+    expect(config.dispatch.maxDynamicTasksPerRun).toBeNull();
+    expect(config.dispatch.maxAuditUnits).toBeNull();
+    config.dispatch.maxDynamicTasksPerRun = 0;
+    config.dispatch.maxAuditUnits = 3;
+    config.budget.maxLlmAttemptsPerRun = 7;
     const yaml = serializeShrikeConfigYaml(config);
     const reparsed = loadConfigFromYamlString(yaml);
     expect(reparsed.modelRoles.sast_triage?.primary).toBe(config.modelRoles.sast_triage?.primary);
     expect(reparsed.staticEngine.ignoreGlobs).toEqual(config.staticEngine.ignoreGlobs);
     expect(reparsed.budget.maxUsd).toBeNull();
+    expect(reparsed.dispatch).toEqual(config.dispatch);
+    expect(reparsed.budget.maxLlmAttemptsPerRun).toBe(7);
 
     const dir = makeTempDir('shrike-cfg-save-');
     const savedPath = join(dir, 'config.yml');

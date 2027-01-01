@@ -367,6 +367,7 @@ export const RunMetadataSchema = z.object({
   reportVersion: z.number().int().positive().optional(),
   gitRevision: TargetGitRevisionSchema.optional(),
   configSnapshot: z.record(z.string(), z.unknown()).optional(),
+  llmAttempts: z.number().int().nonnegative().optional(),
   spentUsd: z.number().nonnegative().optional(),
   maxBudgetUsd: z.number().positive().nullable().optional(),
   nonInteractive: z.boolean().optional(),

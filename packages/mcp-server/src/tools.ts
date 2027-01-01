@@ -78,6 +78,7 @@ export interface ToolContext {
   readonly role: ModelRole;
   readonly isRoot: boolean;
   readonly router?: ModelRouter;
+  readonly beforeLlmAttempt?: () => boolean;
   readonly coordinator?: AgentGraphReader;
   readonly sandboxSession?: SandboxSession;
   readonly proxyClient?: ShrikeProxyClient;

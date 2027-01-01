@@ -225,7 +225,7 @@ export function createFindingTools(): Record<string, RegisteredTool> {
             rootCause: comp.redactedFields.rootCause ?? args.rootCause,
           },
           existing,
-          { router: ctx.router },
+          { router: ctx.router, beforeAttempt: ctx.beforeLlmAttempt },
         );
         if (dedupe.isDuplicate) {
           return {

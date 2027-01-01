@@ -2,6 +2,7 @@ import {
   buildAutoBrief,
   collectRepoFileList,
   getChangedFiles,
+  normalizeAndCapAuditUnits,
   parseSimpleBriefFile,
   synthesizeFallbackAuditUnits,
 } from './audit-inputs';
@@ -131,7 +132,7 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
     runStore.saveRunMetadata(meta);
     detachSpend = control.bindAccounting(0, effectiveBudget, spentUsd => {
       runStore.saveRunMetadata({ ...meta, spentUsd, updatedAt: new Date().toISOString() });
-    });
+    }, () => runStore.reserveLlmAttempt(opts.config.budget.maxLlmAttemptsPerRun));
     eventBus.emit({
       runId,
       type: 'run:started',
@@ -207,6 +208,35 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
       }
     }
 
+    const normalized = normalizeAndCapAuditUnits(selectedUnits, {
+      maxUnits: opts.config.dispatch.maxAuditUnits,
+      preserveTestUnits: Boolean(opts.entryFilter),
+    });
+    if (normalized.grouped || normalized.droppedTestUnits > 0) {
+      selectedUnits = normalized.units;
+      effectiveUnits = normalized.units;
+      const parts: string[] = [];
+      if (normalized.grouped) {
+        parts.push(
+          `Grouped ${normalized.originalCount} route unit(s) into ${normalized.units.length} module/file unit(s) (${opts.config.dispatch.maxAuditUnits == null ? "file batches" : `maxAuditUnits=${opts.config.dispatch.maxAuditUnits}`})`,
+        );
+      }
+      if (normalized.droppedTestUnits > 0) {
+        parts.push(`dropped ${normalized.droppedTestUnits} test unit(s)`);
+      }
+      eventBus.emit({
+        runId,
+        type: 'stage:changed',
+        stage: 'static',
+        detail: parts.join('; '),
+      });
+    } else if (selectedUnits.length > 0) {
+      selectedUnits = normalized.units;
+      const byId = new Map(effectiveUnits.map((u) => [u.unitId, u]));
+      for (const unit of normalized.units) byId.set(unit.unitId, unit);
+      effectiveUnits = [...byId.values()];
+    }
+
     // Stage 1: AuditBrief + persist recoverable audit plan
     eventBus.emit({
       runId,
@@ -258,7 +288,7 @@ export async function runAuditPipeline(opts: AuditPipelineOptions): Promise<Audi
       runId,
       type: 'stage:changed',
       stage: 'audit',
-      detail: `Auditing ${selectedUnits.length} unit(s) in ${mode} mode`,
+      detail: `Auditing ${selectedUnits.length} unit(s) in ${mode} mode · ${initialPlan.tasks.length} initial tasks · concurrency ${opts.config.budget.maxConcurrentAgents}`,
     });
 
     const workerResult = await runWorkerStage({

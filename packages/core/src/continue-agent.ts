@@ -165,7 +165,7 @@ export async function continueAgent(opts: ContinueAgentOptions): Promise<Continu
       if (!active) return;
       active = { ...active, spentUsd, updatedAt: new Date().toISOString() };
       runStore.saveRunMetadata(active);
-    });
+    }, () => runStore.reserveLlmAttempt(opts.config.budget.maxLlmAttemptsPerRun));
 
     const existingSummary = existingFindings.length > 0
       ? `\n已提交的 finding（请勿重复提交）：${existingFindings.map((f) => `${f.id} (${f.title})`).join('; ')}`
@@ -290,6 +290,7 @@ export async function continueAgent(opts: ContinueAgentOptions): Promise<Continu
     const updatedMeta: RunMetadata = {
       ...active,
       ...outcome,
+      llmAttempts: runStore.getLlmAttempts(),
       spentUsd: control.spentUsd,
       updatedAt: new Date().toISOString(),
     };

@@ -91,7 +91,7 @@ export function checkDeterministicDuplicate(
 export async function checkFindingDuplicate(
   candidate: CandidateFindingForDedupe,
   existing: readonly Finding[],
-  opts?: { router?: ModelRouter },
+  opts?: { router?: ModelRouter; beforeAttempt?: () => boolean },
 ): Promise<DedupeVerdict> {
   if (existing.length === 0) {
     return {
@@ -147,6 +147,7 @@ export async function checkFindingDuplicate(
     try {
       const recovered = await new TurnRecovery({
         session,
+        beforeAttempt: opts.beforeAttempt,
         retryConfig: () => opts.router!.config.retry,
       }).run({ role: 'user', content: prompt });
       if (recovered.error) throw new Error(recovered.error);

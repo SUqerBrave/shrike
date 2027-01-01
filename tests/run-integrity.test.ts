@@ -437,3 +437,37 @@ test('write failure leaves existing file intact without orphan tmp files and con
   expect(check.errors.some((e) => e.includes('Invalid report.sarif'))).toBe(true);
   expect(check.errors.some((e) => e.includes('Missing expected report.md'))).toBe(true);
 });
+
+test('unpriced sessions share a persisted attempt cap across workers and resume', async () => {
+  const runsDir = tempRoot();
+  const targetPath = join(runsDir, 'repo');
+  mkdirSync(join(targetPath, 'routes'), { recursive: true });
+  writeFileSync(join(targetPath, 'routes/a.ts'),
+    'router.get("/a", async (req,res)=>{res.json({a:1});});\nrouter.get("/b", async (req,res)=>{res.json({b:2});});');
+  const { config } = loadConfig('config.example.yml');
+  config.budget.maxLlmAttemptsPerRun = 1;
+  config.budget.maxConcurrentAgents = 2;
+  const router = new ModelRouter(config);
+  let calls = 0;
+  router.spawnForRole = async () => ({
+    ...createCompletingSession(),
+    async *send(...args) {
+      calls++;
+      yield* createCompletingSession().send(...args);
+    },
+  });
+  const first = await runAuditPipeline({
+    runsDir, targetPath, config, router, mode: 'quick', verifyMode: 'static-only', forceDeep: true,
+  });
+  expect(first.meta.pauseReason).toBe('budget_exceeded');
+  expect(first.meta.llmAttempts).toBe(1);
+  expect(calls).toBe(1);
+  const resume = () => resumeAuditRun({ runsDir, runId: first.runId, config, router });
+  expect((await resume()).meta.status).toBe('paused');
+  expect(calls).toBe(1);
+  config.budget.maxLlmAttemptsPerRun = 4;
+  const finished = await resume();
+  expect(finished.meta.status).toBe('completed');
+  expect(finished.meta.llmAttempts).toBe(calls);
+  expect(calls).toBeGreaterThan(1);
+});

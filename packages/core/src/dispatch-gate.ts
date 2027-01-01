@@ -263,7 +263,8 @@ export class DispatchGate {
 
     // 5. Check dynamic task budget & USD budget
     if (
-      this.opts.control.dynamicTasksDispatched >= this.opts.config.maxDynamicTasksPerRun ||
+      (this.opts.config.maxDynamicTasksPerRun != null &&
+        this.opts.control.dynamicTasksDispatched >= this.opts.config.maxDynamicTasksPerRun) ||
       !this.opts.control.hasBudgetRemaining()
     ) {
       return this.deferToFollowUp(
@@ -487,7 +488,8 @@ export class DispatchGate {
 
     // 5. Check dynamic task budget & USD budget
     if (
-      this.opts.control.dynamicTasksDispatched >= this.opts.config.maxDynamicTasksPerRun ||
+      (this.opts.config.maxDynamicTasksPerRun != null &&
+        this.opts.control.dynamicTasksDispatched >= this.opts.config.maxDynamicTasksPerRun) ||
       !this.opts.control.hasBudgetRemaining()
     ) {
       return this.deferToFollowUp(

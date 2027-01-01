@@ -337,6 +337,7 @@ export function serializeShrikeConfigYaml(config: ShrikeConfig): string {
     ['staticEngine', validated.staticEngine, '# 6. 静态扫描与 Rust 切片器'],
     ['sandbox', validated.sandbox, '# 7. Docker 动态沙箱与 shrike-proxy'],
     ['budget', validated.budget, '# 8. 预算与轮次控制'],
+    ['dispatch', validated.dispatch, '# 任务派发限制'],
     ['reporting', validated.reporting, '# 9. 报告输出配置'],
   ];
 

@@ -198,6 +198,7 @@ export type SandboxConfig = z.infer<typeof SandboxConfigSchema>;
 export const BudgetConfigSchema = z.object({
   maxUsd: z.number().positive().nullable().default(null),
   maxConcurrentAgents: z.number().int().positive().default(5),
+  maxLlmAttemptsPerRun: z.number().int().positive().nullable().default(null),
   maxTurnsPerAgent: z.number().int().positive().default(40),
   maxTurnsByRole: z.record(z.string(), z.number().int().positive()).default({}),
   maxWallClockSecPerAgent: z.number().positive().nullable().default(null),
@@ -229,7 +230,8 @@ export type ReportingConfig = z.infer<typeof ReportingConfigSchema>;
 export const DispatchConfigSchema = z.object({
   enabled: z.boolean().default(true),
   maxDelegationDepth: z.number().int().min(0).max(6).default(2),
-  maxDynamicTasksPerRun: z.number().int().min(0).max(200).default(24),
+  maxDynamicTasksPerRun: z.number().int().nonnegative().nullable().default(null),
+  maxAuditUnits: z.number().int().positive().nullable().default(null),
   maxConcurrentVerifiers: z.number().int().min(1).max(16).default(3),
   autoVerifyStaticConfirmed: z.boolean().default(true),
   autoVerifyHighValueNeedsConfirmation: z.boolean().default(true),

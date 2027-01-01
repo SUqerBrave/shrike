@@ -544,7 +544,7 @@ export async function runDynamicVerificationStage(opts: {
   const requestedConcurrency = opts.concurrency ?? opts.config.dispatch.maxConcurrentVerifiers;
   // Use multiple concurrent slots only when we have a sandboxFactory to isolate ports & proxies per slot.
   const workerCount = opts.sandboxFactory
-    ? Math.max(1, Math.min(requestedConcurrency, candidates.length))
+    ? Math.max(1, Math.min(requestedConcurrency, opts.config.budget.maxConcurrentAgents, candidates.length))
     : 1;
   let nextIdx = 0;
   let verifierUnavailable = false;

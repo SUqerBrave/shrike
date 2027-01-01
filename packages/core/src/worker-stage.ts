@@ -245,7 +245,7 @@ export async function runWorkerStage(opts: RunWorkerStageOptions): Promise<RunWo
     runStore: opts.runStore,
     coordinator: opts.coordinator,
     control: opts.control,
-    maxConcurrent: opts.config.budget.maxConcurrentAgents ?? 5,
+    maxConcurrent: opts.config.budget.maxConcurrentAgents,
     maxConcurrentVerifiers: dispatchCfg.maxConcurrentVerifiers,
   });
 
@@ -441,10 +441,32 @@ export async function runWorkerStage(opts: RunWorkerStageOptions): Promise<RunWo
 
         const followUpTasks: StoredTaskSpec[] = [];
         if (!opts.control.reason && escalated && task.payload.escalationKind) {
-          escalatedUnits += 1;
+          const available = dispatchCfg.maxDynamicTasksPerRun == null
+            ? Infinity
+            : Math.max(0, dispatchCfg.maxDynamicTasksPerRun - opts.control.dynamicTasksDispatched);
+          const enqueueEscalation = (child: StoredTaskSpec) => {
+            if (followUpTasks.length < available) {
+              followUpTasks.push(child);
+              return;
+            }
+            opts.runStore.saveNeedsFollowUp({
+              followUpId: child.taskId,
+              kind: 'investigation',
+              callerAgentId: task.agentId,
+              targetRef: task.unitId,
+              riskArea: child.agentName,
+              hypothesis: escalationReason ?? 'Deep review requested',
+              evidenceRefs: [],
+              priority: 'high',
+              reason: 'budget_limit',
+              dedupeKey: child.taskId,
+              createdAt: new Date().toISOString(),
+            });
+          };
+          if (available > 0) escalatedUnits += 1;
           if (task.payload.escalationKind === 'triage_to_deep') {
             const reasonText = escalationReason ?? 'Suspected high-value logic/auth/concurrency flaw';
-            opts.eventBus.emit({
+            if (available > 0) opts.eventBus.emit({
               runId: opts.runId,
               type: 'routing:escalated',
               unitId: task.unitId,
@@ -452,7 +474,7 @@ export async function runWorkerStage(opts: RunWorkerStageOptions): Promise<RunWo
             });
             for (const spec of deepWorkerSpecs) {
               const escId = `${task.unitId}-${spec.name}-esc`;
-              followUpTasks.push({
+              enqueueEscalation({
                 taskId: escId,
                 unitId: task.unitId,
                 agentId: escId,
@@ -471,7 +493,7 @@ export async function runWorkerStage(opts: RunWorkerStageOptions): Promise<RunWo
           } else if (task.payload.escalationKind === 'sast_to_deep') {
             const reasonText = escalationReason ?? 'Requires deep SAST/SCA reasoning';
             const escId = `${task.unitId}-sast_sca_auditor-esc`;
-            followUpTasks.push({
+            enqueueEscalation({
               taskId: escId,
               unitId: task.unitId,
               agentId: escId,
@@ -489,6 +511,7 @@ export async function runWorkerStage(opts: RunWorkerStageOptions): Promise<RunWo
           }
         }
 
+        opts.control.recordDynamicDispatch(followUpTasks.length);
         return {
           status: loopRes.completed ? 'completed' : opts.control.reason ? 'stopped' : 'failed',
           summary: loopRes.completed ? undefined : (opts.control.reason ?? loopRes.error ?? loopRes.stopReason),
