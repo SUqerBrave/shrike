@@ -50,6 +50,7 @@ export class AuditEventView {
           this.state.selectedAgentId = null;
           this.state.agentListScroll = 0;
           this.state.detailScrollOffset = 0;
+          this.state.dagScrollOffset = 0;
           this.state.findings = [];
           this.state.selectedFindingIdx = 0;
           this.state.findingScroll = 0;

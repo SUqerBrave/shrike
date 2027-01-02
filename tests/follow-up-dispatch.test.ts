@@ -962,6 +962,7 @@ describe('Phase 3: Full E2E loop (Investigation A -> Verify A -> Reverse Investi
       autocompleteIdx: 0,
       transcript: [],
       scrollOffset: 0,
+      dagScrollOffset: 0,
       statusNotice: '',
       overlay: null,
       sessions: [],

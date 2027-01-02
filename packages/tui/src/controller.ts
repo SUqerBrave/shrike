@@ -262,6 +262,7 @@ export class TuiController {
       selectedAgentId: null,
       agentListScroll: 0,
       detailScrollOffset: 0,
+      dagScrollOffset: 0,
       viewportCols: 100,
       viewportRows: 28,
       agents: [],
@@ -654,6 +655,7 @@ export class TuiController {
     this.state.selectedAgentId = null;
     this.state.agentListScroll = 0;
     this.state.detailScrollOffset = 0;
+    this.state.dagScrollOffset = 0;
     this.state.currentStage = 'starting';
     this.notify();
 
@@ -1148,7 +1150,11 @@ export class TuiController {
     const input = raw.trim();
     if (!input) return;
     if (input === '/cancel') {
-      if (!this.cancelAudit()) this.appendBlock('system', ['No active audit.']);
+      if (!this.cancelAudit()) {
+        this.state.statusNotice = 'No active audit.';
+        this.appendBlock('system', ['No active audit.']);
+        this.notify();
+      }
       return;
     }
     if (input === '/pause') return this.pauseView();
@@ -1174,6 +1180,7 @@ export class TuiController {
     const parts = input.slice(1).trim().split(/\s+/);
     const cmd = (parts[0] ?? '').toLowerCase();
     const args = parts.slice(1);
+    this.state.statusNotice = '';
 
     switch (cmd) {
       case 'quit':
@@ -1203,6 +1210,7 @@ export class TuiController {
             '/findings (Ctrl+O)                      打开缺陷与前置条件确认',
             '/bench [run] (Ctrl+B)                   查看或运行 golden-appsec 基线',
             '/agents (Ctrl+G)                        打开实时 Agent 拓扑图',
+            '/dashboard (别名 /dag)                  打开全屏任务进度与模块流 DAG 仪表盘',
             '/doctor                                 环境与 PolicyZone 体检',
             '/preset <name>                          一键切换预设',
             '/set <role> <provider/model> [effort]   修改角色模型',
@@ -1257,6 +1265,12 @@ export class TuiController {
         break;
       case 'agents':
         this.state.overlay = 'agents';
+        break;
+      case 'dashboard':
+      case 'dag':
+        this.refreshCurrentRunArtifacts();
+        this.state.dagScrollOffset = 0;
+        this.state.overlay = 'dashboard';
         break;
       case 'bench':
         this.refreshBenchView();
@@ -1363,6 +1377,7 @@ export class TuiController {
         break;
       }
       default:
+        this.state.statusNotice = `Unknown command "/${cmd}"`;
         this.appendBlock('error', [`Unknown command "/${cmd}". Type /help to list commands.`]);
         break;
     }
@@ -1586,6 +1601,33 @@ export class TuiController {
       }
       return;
     }
+    if (this.state.overlay === 'dashboard') {
+      if (key.name === 'mouse' && key.mouse) {
+        if (key.mouse.button === 'wheel_up') {
+          this.state.dagScrollOffset = Math.max(0, this.state.dagScrollOffset - 3);
+          this.notify();
+        } else if (key.mouse.button === 'wheel_down') {
+          this.state.dagScrollOffset += 3;
+          this.notify();
+        }
+        return;
+      }
+      if (key.name === 'escape' || (key.name === 'char' && key.char === 'q')) {
+        this.state.overlay = null;
+      } else if (key.name === 'up' || key.char === 'k') {
+        this.state.dagScrollOffset = Math.max(0, this.state.dagScrollOffset - 1);
+      } else if (key.name === 'down' || key.char === 'j') {
+        this.state.dagScrollOffset += 1;
+      } else if (key.name === 'pageup') {
+        this.state.dagScrollOffset = Math.max(0, this.state.dagScrollOffset - 6);
+      } else if (key.name === 'pagedown') {
+        this.state.dagScrollOffset += 6;
+      } else if (key.name === 'char' && key.char === 'g') {
+        this.state.dagScrollOffset = 0;
+      }
+      this.notify();
+      return;
+    }
 
     // Mouse support for split subagent tree & inspector
     if (key.name === 'mouse' && key.mouse) {
@@ -1624,6 +1666,7 @@ export class TuiController {
           if (clickedRow >= 0 && clickedRow < items.length) {
             this.state.selectedAgentId = items[clickedRow] ?? null;
             this.state.detailScrollOffset = 0;
+            if (this.state.selectedAgentId === null) this.state.dagScrollOffset = 0;
             this.state.focusedPane = 'agents';
             this.notify();
           }

@@ -20,6 +20,7 @@ export const SLASH_COMMANDS: readonly SlashCommandDef[] = [
   { name: '/findings', description: '打开缺陷与前置条件确认窗（快捷键 Ctrl+O）' },
   { name: '/bench', args: '[run]', description: '打开评测中心或实跑 golden-appsec 基线（快捷键 Ctrl+B）' },
   { name: '/agents', description: '切换实时子 Agent 分屏拓扑与详情检查器（快捷键 Ctrl+G）' },
+  { name: '/dashboard', description: '打开全屏任务进度与模块流 DAG 仪表盘（别名 /dag，Esc 关闭）' },
   { name: '/doctor', description: '在消息流中输出环境、Rust 引擎与 PolicyZone 体检报告' },
   { name: '/brief', args: '[path]', description: '生成离线静态测绘 AuditBrief 摘要' },
   { name: '/preset', args: '<name>', description: '一键切换预设（hybrid-byos | direct-api | max-quality | budget-saver）' },

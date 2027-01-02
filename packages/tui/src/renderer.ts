@@ -15,6 +15,7 @@ import {
 import { ALL_MODEL_ROLES, type ProviderConfig } from '@shrike/schema';
 import { displayWidth, padRight, style, wrapText } from './ansi';
 import { matchSlashCommands } from './commands';
+import { buildDashboardRows, buildMiniProgressStrip } from './dag-view';
 import {
   SPINNER,
   computeSplitLayout,
@@ -276,14 +277,15 @@ function buildTranscriptLines(state: TuiState, width: number): string[] {
 
     if (block.kind === 'tool') {
       for (const line of block.lines) {
-        out.push(` ${style.cyan('⚙')} ${style.muted(line)}`);
+        const flat = line.replace(/\s+/g, ' ').trim();
+        out.push(` ${style.cyan('⚙')} ${style.muted(flat)}`);
       }
       continue;
     }
 
     if (block.kind === 'assistant') {
       if (block.title) {
-        out.push(` ${style.accent('●')} ${style.bold(block.title)}`);
+        out.push(` ${style.accent('●')} ${style.bold(block.title.replace(/[\r\n\t]+/g, ' '))}`);
       }
       for (const line of block.lines) {
         for (const w of wrapText(line, contentW)) {
@@ -296,7 +298,7 @@ function buildTranscriptLines(state: TuiState, width: number): string[] {
 
     // system
     if (block.title) {
-      out.push(` ${style.muted('•')} ${style.bold(block.title)}`);
+      out.push(` ${style.muted('•')} ${style.bold(block.title.replace(/[\r\n\t]+/g, ' '))}`);
       for (const line of block.lines) {
         for (const w of wrapText(line, contentW)) {
           out.push(`   ${style.muted(w)}`);
@@ -394,7 +396,8 @@ function buildStatusLine(state: TuiState, width: number): string {
   if (active.length) findings = `${style.red(high + ' HIGH')} · ${style.yellow((active.length - high) + ' MED')}`;
   if (ruledOut) findings += ` · ${ruledOut} 已排除`;
   if (state.findingsError) findings = style.red('读取失败');
-  const line = ` ${style.bold('shrike')} · Ctrl+O Findings ${findings} · ${dir} · deep:${style.cyan(shortModel(deep.primary))}(${deep.effort}) · triage:${shortModel(triage.primary)} · zone:${zone} · ${tokStr}${dirty}${scrollHint} ${style.dim('│ Ctrl+P models · Ctrl+B bench · Ctrl+G agents')}`;
+  const notice = state.statusNotice && !state.overlay ? ` · ${style.yellow(`▸ ${state.statusNotice}`)}` : '';
+  const line = ` ${style.bold('shrike')}${notice} · Ctrl+O Findings ${findings} · ${dir} · deep:${style.cyan(shortModel(deep.primary))}(${deep.effort}) · triage:${shortModel(triage.primary)} · zone:${zone} · ${tokStr}${dirty}${scrollHint} ${style.dim('│ Ctrl+P models · Ctrl+B bench · Ctrl+G agents')}`;
   return padRight(style.surface(line), width);
 }
 
@@ -926,15 +929,28 @@ function buildSplitAgentRows(
   const selectedAgent = state.selectedAgentId
     ? state.agents.find((a) => a.agentId === state.selectedAgentId)
     : undefined;
+  let rightFooter = 'Wheel / PgUp PgDn scroll · Ctrl+O findings';
 
   if (!selectedAgent) {
     rightTitle = `Audit Timeline (${state.currentStage})`;
     const allTranscript = buildTranscriptLines(state, rightInnerW);
-    const maxScroll = Math.max(0, allTranscript.length - innerH);
+    const showMiniHeader = state.agents.length > 0 && innerH >= 6;
+    const headerRows = showMiniHeader
+      ? [
+          buildMiniProgressStrip(state, rightInnerW),
+          style.border('─'.repeat(Math.max(4, rightInnerW))),
+        ]
+      : [];
+    const feedH = Math.max(1, innerH - headerRows.length);
+    const maxScroll = Math.max(0, allTranscript.length - feedH);
     const scroll = Math.min(state.scrollOffset, maxScroll);
     const endIdx = Math.max(0, allTranscript.length - scroll);
-    const startIdx = Math.max(0, endIdx - innerH);
-    rightBody = allTranscript.slice(startIdx, endIdx);
+    const startIdx = Math.max(0, endIdx - feedH);
+    rightBody = [...headerRows, ...allTranscript.slice(startIdx, endIdx)];
+    rightFooter =
+      state.agents.length > 0
+        ? 'Wheel / PgUp PgDn scroll · /dashboard DAG · Ctrl+O findings'
+        : 'Wheel / PgUp PgDn scroll · Ctrl+O findings';
   } else {
     rightTitle = `${selectedAgent.name} [${selectedAgent.role}]`;
     const endMs = selectedAgent.endedAtMs ?? Date.now();
@@ -1005,7 +1021,7 @@ function buildSplitAgentRows(
     rightBody.slice(0, innerH),
     rightW,
     state.focusedPane === 'detail' && state.overlay === null,
-    'Wheel / PgUp PgDn scroll · Ctrl+O findings',
+    rightFooter,
   );
 
   const joined: string[] = [];
@@ -1156,6 +1172,21 @@ export function renderFrame(state: TuiState, colsInput = 100, rowsInput = 28): s
           'Esc close',
         );
         break;
+      case 'dashboard': {
+        const dashW = Math.max(76, cols - 2);
+        const dashH = Math.max(12, rows - 2);
+        const dashInnerW = Math.max(20, dashW - 2);
+        const dashInnerH = Math.max(8, dashH - 2);
+        const feedLines = buildTranscriptLines(state, Math.max(30, Math.floor(dashInnerW * 0.44)));
+        box = roundedBox(
+          `Shrike Dashboard · Execution DAG (${state.currentStage})`,
+          buildDashboardRows(state, dashInnerW, dashInnerH, feedLines),
+          dashW,
+          true,
+          '↑↓/j/k/Wheel scroll modules · PgUp/PgDn page · g top · Esc close',
+        );
+        break;
+      }
     }
     screen = stampOverlay(screen, box, cols);
   }

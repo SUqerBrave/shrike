@@ -178,7 +178,8 @@ describe('ShrikeEventBus & events.jsonl persistence', () => {
 describe('OMP-style @shrike/tui helpers, composer, overlays, and Model Hub', () => {
   test('CJK-aware displayWidth/truncateWidth, slash matching, and parseKeypress decoding', () => {
     expect(displayWidth('abc')).toBe(3);
-    expect(displayWidth('中文')).toBe(4);
+    expect(displayWidth('你好世界测试')).toBe(12);
+    expect(displayWidth('⚡')).toBe(2);
     expect(displayWidth('\x1b[32m你好\x1b[0m')).toBe(4);
     expect(stripAnsi(truncateWidth('你好世界测试', 6))).toBe('你好…');
     expect(matchSlashCommands('/mod').map((c) => c.name)).toContain('/models');
@@ -971,6 +972,232 @@ describe('OMP-style @shrike/tui helpers, composer, overlays, and Model Hub', () 
       expect(ctrl.state.detailScrollOffset).toBe(6);
       await ctrl.handleKey({ name: 'pagedown', raw: '\x1b[6~' });
       expect(ctrl.state.detailScrollOffset).toBe(0);
+    } finally {
+      ctrl.dispose();
+    }
+  });
+
+  test('All Activity right pane renders live Execution DAG with unit grouping, merge edges, scrolling, and v toggle', async () => {
+    const dir = makeTempDir('shrike-tui-dag-');
+    const configPath = join(dir, 'config.yml');
+    const ctrl = new TuiController({ configPath, targetPath: REPO_ROOT });
+    const bus = (ctrl as unknown as { eventBus: ShrikeEventBus }).eventBus;
+    try {
+      ctrl.setViewport(140, 32);
+      ctrl.state.splitAgentView = true;
+      ctrl.state.selectedAgentId = null;
+
+      bus.emit({
+        type: 'run:started',
+        runId: 'run-dag',
+        targetPath: '/repo',
+        mode: 'standard',
+        verifyMode: 'auto',
+      });
+      bus.emit({ type: 'stage:changed', stage: 'audit', detail: 'Auditing 2 modules' });
+      bus.emit({
+        type: 'agent:registered',
+        agentId: 'root',
+        parentId: null,
+        name: 'Root Audit Coordinator',
+        role: 'auditor_deep',
+        status: 'running',
+      });
+      bus.emit({
+        type: 'agent:registered',
+        agentId: 'u-infra-authnz',
+        parentId: 'root',
+        name: 'authnz_auditor@group-apps-server-src-api-routes-infra-ts-2700b9a9ac',
+        role: 'auditor_deep',
+        status: 'running',
+      });
+      bus.emit({
+        type: 'agent:registered',
+        agentId: 'u-infra-logic',
+        parentId: 'root',
+        name: 'business_logic_auditor@group-apps-server-src-api-routes-infra-ts-2700b9a9ac',
+        role: 'auditor_deep',
+        status: 'running',
+      });
+      bus.emit({
+        type: 'agent:status',
+        agentId: 'u-infra-authnz',
+        status: 'running',
+        summary: 'checking auth',
+      });
+      bus.emit({
+        type: 'agent:turn',
+        agentId: 'u-infra-authnz',
+        turn: 12,
+        maxTurns: 90,
+        providerId: 'mock',
+        modelId: 'model-x',
+      });
+      bus.emit({
+        type: 'tool:call',
+        agentId: 'u-infra-authnz',
+        toolName: 'read_file',
+        callId: 'tc1',
+        argsSummary: 'routes/infra.ts',
+      });
+      bus.emit({
+        type: 'agent:status',
+        agentId: 'u-infra-logic',
+        status: 'completed',
+        summary: 'done',
+      });
+      bus.emit({
+        type: 'agent:registered',
+        agentId: 'ver-vuln-0001',
+        parentId: 'u-infra-authnz',
+        name: 'ver:vuln-0001',
+        role: 'poc_verifier',
+        status: 'running',
+        dispatchMeta: {
+          dispatchedBy: 'u-infra-authnz',
+          taskKind: 'verification',
+          hypothesis: 'bypass check',
+          targetRef: 'infra.ts:10',
+          priority: 'high',
+          dedupeKey: 'ver:vuln-0001',
+          sources: [
+            {
+              callerAgentId: 'u-infra-authnz',
+              evidenceRefs: ['vuln-0001'],
+              hypothesis: 'h1',
+              recordedAt: new Date().toISOString(),
+            },
+            {
+              callerAgentId: 'u-infra-logic',
+              evidenceRefs: ['vuln-0001'],
+              hypothesis: 'h2',
+              recordedAt: new Date().toISOString(),
+            },
+          ],
+        },
+      });
+      bus.emit({
+        type: 'agent:status',
+        agentId: 'ver-vuln-0001',
+        status: 'running',
+        summary: 'running poc',
+      });
+      bus.emit({
+        type: 'finding:saved',
+        agentId: 'u-infra-authnz',
+        findingId: 'vuln-0001',
+        title: 'Missing auth on infra endpoint',
+        severity: 'high',
+        category: 'authnz',
+        state: 'StaticConfirmed',
+      });
+
+      // Default All Activity view stays clean single-column timeline with compact progress strip
+      const baseFrame = renderFrame(ctrl.state, 160, 34);
+      const basePlain = stripAnsi(baseFrame);
+      expect(basePlain).toContain('Audit Timeline (audit)');
+      expect(basePlain).not.toContain('MODULE FLOW DAG');
+      expect(basePlain).toContain('/dashboard DAG');
+      expect(basePlain).toContain('routes/infra.ts');
+
+      // Open full-screen /dashboard overlay
+      await ctrl.executeCommand('/dashboard');
+      expect(ctrl.state.overlay).toBe('dashboard');
+
+      const wideFrame = renderFrame(ctrl.state, 160, 34);
+      const widePlain = stripAnsi(wideFrame);
+      const wideRows = widePlain.split('\n');
+      expect(wideRows).toHaveLength(34);
+      for (const row of wideRows) {
+        expect(displayWidth(row)).toBeLessThanOrEqual(160);
+      }
+
+      expect(widePlain).toContain('Shrike Dashboard · Execution DAG (audit)');
+      expect(widePlain).toContain('1. Static');
+      expect(widePlain).toContain('3. Audit');
+      expect(widePlain).toContain('4. Verify');
+      expect(widePlain).toContain('──▶');
+      expect(widePlain).toContain('MODULE FLOW DAG');
+      expect(widePlain).toContain('routes/infra.ts');
+      expect(widePlain).toContain('⇐ ×2');
+      expect(widePlain).toContain('ACTIVE WORKERS');
+      expect(widePlain).not.toContain('⚡');
+      expect(widePlain).toContain('⚙ read_file');
+      expect(widePlain).toContain('LIVE FEED');
+
+      // Verify narrow mode renders cleanly with no overflow
+      const narrowFrame = renderFrame(ctrl.state, 90, 26);
+      const narrowRows = stripAnsi(narrowFrame).split('\n');
+      expect(narrowRows).toHaveLength(26);
+      for (const row of narrowRows) {
+        expect(displayWidth(row)).toBeLessThanOrEqual(90);
+      }
+      expect(stripAnsi(narrowFrame)).toContain('MODULE FLOW DAG');
+
+      // Scroll via wheel and keyboard inside dashboard overlay
+      await ctrl.handleKey({
+        name: 'mouse',
+        mouse: { button: 'wheel_down', col: 80, row: 10, release: false },
+        raw: '\x1b[<65;80;10M',
+      });
+      expect(ctrl.state.dagScrollOffset).toBe(3);
+      await ctrl.handleKey({
+        name: 'mouse',
+        mouse: { button: 'wheel_up', col: 80, row: 10, release: false },
+        raw: '\x1b[<64;80;10M',
+      });
+      expect(ctrl.state.dagScrollOffset).toBe(0);
+      await ctrl.handleKey({ name: 'char', char: 'j', raw: 'j' });
+      expect(ctrl.state.dagScrollOffset).toBe(1);
+      await ctrl.handleKey({ name: 'char', char: 'k', raw: 'k' });
+      expect(ctrl.state.dagScrollOffset).toBe(0);
+      await ctrl.handleKey({ name: 'pagedown', raw: '\x1b[6~' });
+      expect(ctrl.state.dagScrollOffset).toBe(6);
+      await ctrl.handleKey({ name: 'pageup', raw: '\x1b[5~' });
+      expect(ctrl.state.dagScrollOffset).toBe(0);
+      await ctrl.handleKey({ name: 'char', char: 'g', raw: 'g' });
+      expect(ctrl.state.dagScrollOffset).toBe(0);
+
+      // Esc closes overlay and /dag alias reopens it
+      await ctrl.handleKey({ name: 'escape', raw: '\x1b' });
+      expect(ctrl.state.overlay).toBeNull();
+      await ctrl.executeCommand('/dag');
+      expect(ctrl.state.overlay).toBe('dashboard');
+      await ctrl.handleKey({ name: 'char', char: 'q', raw: 'q' });
+      expect(ctrl.state.overlay).toBeNull();
+
+      // Running /cancel with no active audit while viewing a sub-agent surfaces notice in bottom status bar
+      ctrl.state.selectedAgentId = 'u-infra-authnz';
+      await ctrl.executeCommand('/cancel');
+      expect(ctrl.state.statusNotice).toBe('No active audit.');
+      const cancelPlain = stripAnsi(renderFrame(ctrl.state, 160, 34));
+      expect(cancelPlain).toContain('▸ No active audit.');
+
+      // Multi-line tool failures (e.g. Zod JSON error) must never inject raw newlines/CR into frame rows
+      bus.emit({
+        type: 'tool:result',
+        agentId: 'ver-vuln-0001',
+        toolName: 'submit_verification_result',
+        success: false,
+        summary: '[\r\n  {\n    "code": "invalid_type",\n    "expected": "object"\n  }\n]',
+      });
+      ctrl.state.selectedAgentId = null;
+      const activityFrame = renderFrame(ctrl.state, 160, 34);
+      const activityRows = stripAnsi(activityFrame).split('\n');
+      expect(activityRows).toHaveLength(34);
+      for (const row of activityRows) {
+        expect(row).not.toContain('\r');
+        expect(displayWidth(row)).toBeLessThanOrEqual(160);
+      }
+      await ctrl.executeCommand('/dashboard');
+      const dashFrame = renderFrame(ctrl.state, 160, 34);
+      const dashRows = stripAnsi(dashFrame).split('\n');
+      expect(dashRows).toHaveLength(34);
+      expect(dashRows[1]).toContain('Shrike Dashboard · Execution DAG');
+      for (const row of dashRows) {
+        expect(row).not.toContain('\r');
+        expect(displayWidth(row)).toBeLessThanOrEqual(160);
+      }
     } finally {
       ctrl.dispose();
     }

@@ -12,7 +12,7 @@ import type {
 } from '@shrike/schema';
 
 export type TuiTab = 'audit' | 'models' | 'findings' | 'bench' | 'doctor';
-export type OverlayKind = 'models' | 'findings' | 'bench' | 'agents' | 'login' | 'logout' | 'sessions';
+export type OverlayKind = 'models' | 'findings' | 'bench' | 'agents' | 'dashboard' | 'login' | 'logout' | 'sessions';
 export interface SessionEntry {
   id: string;
   kind: 'run' | 'view';
@@ -196,6 +196,7 @@ export interface TuiState {
   selectedAgentId: string | null;
   agentListScroll: number;
   detailScrollOffset: number;
+  dagScrollOffset: number;
   viewportCols: number;
   viewportRows: number;
   agents: TuiAgentItem[];

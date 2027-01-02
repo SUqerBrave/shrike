@@ -57,23 +57,31 @@ export function stripAnsi(input: string): string {
 
 function isWideCodePoint(cp: number): boolean {
   return (
-    cp >= 0x1100 &&
-    (cp <= 0x115f ||
-      cp === 0x2329 ||
-      cp === 0x232a ||
-      (cp >= 0x2e80 && cp <= 0x3247 && cp !== 0x303f) ||
-      (cp >= 0x3250 && cp <= 0x4dbf) ||
-      (cp >= 0x4e00 && cp <= 0xa4c6) ||
-      (cp >= 0xa960 && cp <= 0xa97c) ||
-      (cp >= 0xac00 && cp <= 0xd7a3) ||
-      (cp >= 0xf900 && cp <= 0xfaff) ||
-      (cp >= 0xfe10 && cp <= 0xfe19) ||
-      (cp >= 0xfe30 && cp <= 0xfe6b) ||
-      (cp >= 0xff01 && cp <= 0xff60) ||
-      (cp >= 0xffe0 && cp <= 0xffe6) ||
-      (cp >= 0x1f300 && cp <= 0x1f64f) ||
-      (cp >= 0x1f900 && cp <= 0x1f9ff) ||
-      (cp >= 0x20000 && cp <= 0x3fffd))
+    cp === 0x231a ||
+    cp === 0x231b ||
+    (cp >= 0x23e9 && cp <= 0x23f3) ||
+    cp === 0x26a1 ||
+    cp === 0x2705 ||
+    cp === 0x274c ||
+    cp === 0x2753 ||
+    cp === 0x2757 ||
+    (cp >= 0x1100 &&
+      (cp <= 0x115f ||
+        cp === 0x2329 ||
+        cp === 0x232a ||
+        (cp >= 0x2e80 && cp <= 0x3247 && cp !== 0x303f) ||
+        (cp >= 0x3250 && cp <= 0x4dbf) ||
+        (cp >= 0x4e00 && cp <= 0xa4c6) ||
+        (cp >= 0xa960 && cp <= 0xa97c) ||
+        (cp >= 0xac00 && cp <= 0xd7a3) ||
+        (cp >= 0xf900 && cp <= 0xfaff) ||
+        (cp >= 0xfe10 && cp <= 0xfe19) ||
+        (cp >= 0xfe30 && cp <= 0xfe6b) ||
+        (cp >= 0xff01 && cp <= 0xff60) ||
+        (cp >= 0xffe0 && cp <= 0xffe6) ||
+        (cp >= 0x1f300 && cp <= 0x1f64f) ||
+        (cp >= 0x1f900 && cp <= 0x1f9ff) ||
+        (cp >= 0x20000 && cp <= 0x3fffd)))
   );
 }
 
@@ -92,8 +100,13 @@ export function displayWidth(input: string): number {
   return width;
 }
 
+export function sanitizeSingleLine(input: string): string {
+  return input.replace(/[\r\n\t]+/g, ' ');
+}
+
 export function truncateWidth(input: string, maxWidth: number): string {
   if (maxWidth <= 0) return '';
+  input = sanitizeSingleLine(input);
   if (displayWidth(input) <= maxWidth) return input;
 
   let out = '';
@@ -134,14 +147,15 @@ export function padRight(input: string, width: number): string {
 export function wrapText(input: string, maxWidth: number): string[] {
   if (maxWidth <= 4) return [truncateWidth(input, Math.max(1, maxWidth))];
   const result: string[] = [];
-  for (const rawLine of input.split('\n')) {
-    if (displayWidth(rawLine) <= maxWidth) {
-      result.push(rawLine);
+  for (const rawLine of input.split(/\r?\n/)) {
+    const cleanLine = rawLine.replace(/[\r\t]+/g, ' ');
+    if (displayWidth(cleanLine) <= maxWidth) {
+      result.push(cleanLine);
       continue;
     }
     let cur = '';
     let used = 0;
-    for (const ch of rawLine) {
+    for (const ch of cleanLine) {
       const w = charWidth(ch);
       if (used + w > maxWidth) {
         result.push(cur);
