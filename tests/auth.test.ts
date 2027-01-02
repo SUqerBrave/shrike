@@ -629,4 +629,92 @@ describe('TUI /login & /logout overlay flow', () => {
       store.close();
     }
   });
+
+  test('multi-account /login stores multiple opencode_go accounts, updates badge, and clears stale quotaWindows', async () => {
+    const dir = makeTempDir();
+    const configPath = join(dir, 'config.yml');
+    const authDbPath = join(dir, 'auth.db');
+    const cachePath = join(dir, 'model-catalog.json');
+
+    const store = new AuthStore(authDbPath);
+    store.saveCredential({
+      providerId: 'opencode_go',
+      type: 'api_key',
+      accountLabel: 'default',
+      accessToken: 'sk-go-acct1',
+      baseUrl: 'https://opencode.ai/zen/go/v1',
+      setAsDefault: true,
+    });
+
+    const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (headers.Authorization === 'Bearer sk-go-acct2' && String(input).endsWith('/models')) {
+        return Response.json({ data: [{ id: 'deepseek-v4.1-flash' }] });
+      }
+      if (headers.Authorization === 'Bearer sk-go-acct3' && String(input).endsWith('/models')) {
+        return Response.json({ data: [{ id: 'deepseek-v4.1-flash' }] });
+      }
+      return new Response('unauthorized', { status: 401 });
+    }) as unknown as typeof fetch;
+
+    const ctrl = new TuiController({
+      configPath,
+      authStore: store,
+      cachePath,
+      fetchImpl: fakeFetch,
+    });
+
+    try {
+      // Simulate stale quota countdown banner leftover from exhausted acct1
+      ctrl.state.quotaWindows.set('OPENCODE_API_KEY', Date.now() + 43 * 3600_000);
+
+      // Direct CLI-style /login opencode_go acct2
+      await ctrl.executeCommand('/login opencode_go acct2');
+      expect(ctrl.state.overlay).toBe('login');
+      expect(ctrl.state.loginWizard.accountLabel).toBe('acct2');
+      expect(ctrl.state.loginWizard.step).toBe('select_endpoint');
+
+      // Choose first endpoint (OpenCode Zen Go)
+      await ctrl.handleKey({ name: 'enter', raw: '\r' });
+      expect(ctrl.state.loginWizard.step).toBe('input_key');
+      for (const ch of 'sk-go-acct2') {
+        await ctrl.handleKey({ name: 'char', char: ch, raw: ch });
+      }
+      await ctrl.handleKey({ name: 'enter', raw: '\r' });
+
+      expect(store.getCredential('opencode_go', 'default')?.accessToken).toBe('sk-go-acct1');
+      expect(store.getCredential('opencode_go', 'acct2')?.accessToken).toBe('sk-go-acct2');
+      expect(ctrl.state.authStatusMap.opencode_go?.accountCount).toBe(2);
+      expect(ctrl.state.quotaWindows.size).toBe(0);
+
+      // Overlay 'a' add-account flow
+      await ctrl.executeCommand('/login');
+      const idx = Object.keys(ctrl.state.authStatusMap).indexOf('opencode_go');
+      ctrl.state.loginWizard.selectedProviderIdx = idx;
+      const listFrame = renderFrame(ctrl.state, 110, 30);
+      expect(listFrame).toContain('stored(2)');
+
+      await ctrl.handleKey({ name: 'char', char: 'a', raw: 'a' });
+      expect(ctrl.state.loginWizard.step).toBe('input_account');
+      expect(ctrl.state.loginWizard.input).toBe('account-3');
+      await ctrl.handleKey({ name: 'enter', raw: '\r' });
+      expect(ctrl.state.loginWizard.accountLabel).toBe('account-3');
+      expect(ctrl.state.loginWizard.step).toBe('select_endpoint');
+      await ctrl.handleKey({ name: 'enter', raw: '\r' });
+      for (const ch of 'sk-go-acct3') {
+        await ctrl.handleKey({ name: 'char', char: ch, raw: ch });
+      }
+      await ctrl.handleKey({ name: 'enter', raw: '\r' });
+
+      expect(store.listCredentials('opencode_go').map((c) => c.accountLabel).sort()).toEqual([
+        'account-3',
+        'acct2',
+        'default',
+      ]);
+      expect(ctrl.state.authStatusMap.opencode_go?.accountCount).toBe(3);
+    } finally {
+      ctrl.dispose();
+      store.close();
+    }
+  });
 });

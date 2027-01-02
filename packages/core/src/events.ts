@@ -60,6 +60,12 @@ export type ShrikeEventPayload =
       readonly modelId: string;
     }
   | {
+      readonly type: 'provider:quota';
+      readonly group: string;
+      readonly until: number;
+      readonly agentId: string;
+    }
+  | {
       readonly type: 'provider:response';
       readonly providerId: string;
       readonly modelId: string;

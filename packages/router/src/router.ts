@@ -10,7 +10,8 @@ import {
   type ProviderConfig,
   type ShrikeConfig,
 } from '@shrike/schema';
-import { listProviderCredentialCandidates, type AuthStore } from './auth-store';
+import { quotaGroup, quotaKey, QuotaWindows, type QuotaPause } from './quota';
+import { listProviderCredentialCandidates, resolveProviderAuth, type AuthStore } from './auth-store';
 import { ratePolicy } from './provider-governor';
 import { ManagedAgentSession } from './managed-session';
 import { ProviderRequestLimiter, processProviderRequestLimiter } from './request-limiter';
@@ -115,7 +116,9 @@ export class ModelRouter {
   private readonly requestLimiter: ProviderRequestLimiter;
   private readonly slotBroker?: ProviderSlotBroker;
   private readonly coordinationKey?: string;
+  private readonly quotas = new QuotaWindows();
   private readonly cooldowns = new Map<string, number>();
+  private readonly credentialCooldowns = new Map<number, number>();
 
   constructor(
     config: ShrikeConfig,
@@ -200,6 +203,84 @@ export class ModelRouter {
     };
   }
 
+  private safeListCredentialCandidates(providerId: string) {
+    try {
+      return listProviderCredentialCandidates(providerId, this.authStore);
+    } catch {
+      return [];
+    }
+  }
+
+  private getStoredCredentialPause(
+    providerId: string,
+    provider: ProviderConfig,
+    currentCredentialId?: number,
+  ): QuotaPause | undefined {
+    const group = quotaGroup(providerId, provider);
+    if (currentCredentialId === undefined) {
+      return this.quotas.current(group);
+    }
+    const currentPause = this.quotas.current(quotaKey(providerId, provider, currentCredentialId));
+    if (!currentPause) return undefined;
+    const creds = this.safeListCredentialCandidates(providerId);
+    const allPauses = creds.map((cred) =>
+      this.quotas.current(quotaKey(providerId, provider, cred.id)),
+    );
+    if (creds.length > 0 && allPauses.every((p): p is QuotaPause => Boolean(p))) {
+      return { group, until: Math.min(...allPauses.map((p) => p.until)) };
+    }
+    return { group, until: currentPause.until };
+  }
+
+  private pickAvailableCredentialId(providerId: string, provider: ProviderConfig): number | undefined {
+    if (resolveProviderAuth(providerId, provider, this.authStore).source === 'env') {
+      return undefined;
+    }
+    const creds = this.safeListCredentialCandidates(providerId);
+    if (creds.length === 0) return undefined;
+    const now = Date.now();
+    const healthy = creds.find(
+      (cred) =>
+        !this.quotas.current(quotaKey(providerId, provider, cred.id)) &&
+        (this.credentialCooldowns.get(cred.id) ?? 0) <= now,
+    );
+    if (healthy) return healthy.id === creds[0]!.id ? undefined : healthy.id;
+    const unpaused = creds.find(
+      (cred) => !this.quotas.current(quotaKey(providerId, provider, cred.id)),
+    );
+    if (unpaused) return unpaused.id === creds[0]!.id ? undefined : unpaused.id;
+    let earliest = creds[0]!;
+    let earliestUntil = this.quotas.current(quotaKey(providerId, provider, earliest.id))?.until ?? Infinity;
+    for (const cred of creds.slice(1)) {
+      const until = this.quotas.current(quotaKey(providerId, provider, cred.id))?.until ?? Infinity;
+      if (until < earliestUntil) {
+        earliest = cred;
+        earliestUntil = until;
+      }
+    }
+    return earliest.id;
+  }
+
+  getQuotaPause(role: ModelRole) {
+    if (!this.config.retry.pauseOnQuotaExhausted) return;
+    const primary = this.config.modelRoles[role]?.primary;
+    if (!primary) return;
+    const { providerId } = parseModelRef(primary);
+    const provider = this.config.providers[providerId];
+    if (!provider) return;
+    const group = quotaGroup(providerId, provider);
+    if (resolveProviderAuth(providerId, provider, this.authStore).source === 'env') {
+      return this.quotas.current(group);
+    }
+    const creds = this.safeListCredentialCandidates(providerId);
+    if (creds.length === 0) return this.quotas.current(group);
+    const pauses = creds.map((cred) =>
+      this.quotas.current(quotaKey(providerId, provider, cred.id)),
+    );
+    if (pauses.some((p) => !p)) return undefined;
+    return { group, until: Math.min(...pauses.map((p) => p!.until)) };
+  }
+
   private getRuntime(provider: ProviderConfig): AgentRuntime {
     if (provider.runtime === 'direct_api') {
       const adapter = provider.adapter ?? 'openai';
@@ -230,6 +311,13 @@ export class ModelRouter {
       budget = initialBudget,
     ): Promise<AgentSession> => {
       const runtime = this.getRuntime(target.provider);
+      // Local harnesses and custom runtimes handle their own authentication.
+      if (target !== resolved.primary && credentialId === undefined &&
+          (runtime instanceof AnthropicApiRuntime || (runtime instanceof OpenAICompatRuntime &&
+            (target.provider.billing === 'metered_usd' || target.provider.billing === 'subscription'))) &&
+          !resolveProviderAuth(target.providerId, target.provider, this.authStore).apiKey) {
+        throw new Error(`Missing credentials for provider "${target.providerId}"`);
+      }
       let attempt = 1;
       for (;;) {
         if (!budget.fitsDeadline()) throw new Error('Agent wall-clock deadline reached');
@@ -246,6 +334,7 @@ export class ModelRouter {
           return await runtime.spawnSession(spec);
         } catch (error) {
           lastError = error;
+          if (error instanceof Error && /^Missing credentials for provider/i.test(error.message)) throw error;
           const retry = this.config.retry;
           const quotaPause = error instanceof QuotaExhaustedError && retry.pauseOnQuotaExhausted;
           if (quotaPause || attempt >= retry.maxAttemptsPerModel) {
@@ -267,15 +356,18 @@ export class ModelRouter {
     for (const target of orderedCandidates) {
       tried.push(target.ref);
       try {
-        const session = await spawnTarget(target);
+        const initialCredentialId = this.pickAvailableCredentialId(target.providerId, target.provider);
+        const session = await spawnTarget(target, initialCredentialId);
         return new ManagedAgentSession({
           session,
           target,
           targetIndex: candidates.indexOf(target),
+          quotas: this.quotas,
+          pauseOnQuota: () => this.config.retry.pauseOnQuotaExhausted,
           candidates,
           spawnTarget,
           listCredentialIds: (providerId) =>
-            listProviderCredentialCandidates(providerId, this.authStore).map((cred) => cred.id),
+            this.safeListCredentialCandidates(providerId).map((cred) => cred.id),
           getRatePolicy: provider => ratePolicy(this.config, provider),
           getMaxQueueWait: () => this.config.requestLimits.maxQueueWaitMs,
           countInputTokens: this.countInputTokens,
@@ -284,6 +376,9 @@ export class ModelRouter {
           getRequestLimit: (providerId) => this.config.requestLimits.maxInFlightRequests[providerId],
           getCooldown: (ref) => this.cooldowns.get(ref),
           noteCooldown: (ref, until) => this.cooldowns.set(ref, until),
+          getCredentialCooldown: (id) => this.credentialCooldowns.get(id),
+          noteCredentialCooldown: (id, until) => this.credentialCooldowns.set(id, until),
+          getProviderQuotaPause: (pid, prov, cid) => this.getStoredCredentialPause(pid, prov, cid),
           limiter: this.requestLimiter,
           slotBroker: this.slotBroker,
           signal: baseSpec.signal,

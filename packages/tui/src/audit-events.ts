@@ -43,6 +43,7 @@ export class AuditEventView {
         this.state.currentStage = isSameRun ? 'audit' : 'starting';
         this.state.splitAgentView = true;
         this.state.requestStats.clear();
+        this.state.quotaWindows.clear();
         this.state.requestOffset = 0;
         if (!isSameRun) {
           this.state.agents = [];
@@ -155,6 +156,15 @@ export class AuditEventView {
         this.notify();
         break;
       }
+      case 'provider:quota': {
+        const previous = this.state.quotaWindows.get(ev.group) ?? 0;
+        if (ev.until > previous) {
+          this.state.quotaWindows.set(ev.group, ev.until);
+          this.appendBlock('system', [`${ev.group} 额度已用尽，预计 ${new Date(ev.until).toLocaleTimeString()} 自动重试`]);
+        }
+        this.notify();
+        break;
+      }
       case 'provider:response': {
         const stats = this.requestStatsFor(`${ev.providerId}/${ev.modelId}`);
         stats.responses++;
@@ -247,6 +257,7 @@ export class AuditEventView {
         break;
       case 'run:completed':
         this.state.auditRunning = false;
+        this.state.quotaWindows.clear();
         this.state.currentStage = 'completed';
         this.state.lastAuditExitCode = ev.exitCode;
         this.refreshCurrentRunArtifacts();
@@ -261,6 +272,7 @@ export class AuditEventView {
         break;
       case 'run:failed':
         this.state.auditRunning = false;
+        this.state.quotaWindows.clear();
         this.state.currentStage = ev.status ?? 'failed';
         this.state.lastAuditExitCode = ev.exitCode ?? 1;
         this.refreshCurrentRunArtifacts();

@@ -360,6 +360,16 @@ function formatUsd(usd: number): string {
 }
 
 function buildStatusLine(state: TuiState, width: number): string {
+  if (state.auditRunning && state.quotaWindows.size) {
+    const now = Date.now();
+    const countdowns = [...state.quotaWindows].filter(([, until]) => until > now).map(([group, until]) => {
+      const seconds = Math.ceil((until - now) / 1000);
+      const clock = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+        .map(n => String(n).padStart(2, '0')).join(':');
+      return `${clock} ${group}`;
+    });
+    if (countdowns.length) return padRight(style.yellow(` 额度等待 · ${countdowns.join(' · ')} · 到时自动重试 · /cancel 取消`), width);
+  }
   const dir = basename(state.targetPath) || state.targetPath;
   const deep = state.config.modelRoles.auditor_deep!;
   const triage = state.config.modelRoles.sast_triage!;
@@ -606,7 +616,7 @@ function renderModelHubOverlay(state: TuiState, width: number, maxH: number): st
 function renderLoginOverlay(state: TuiState, width: number, maxH: number): string[] {
   const wiz = state.loginWizard;
   const lines: string[] = [];
-  let hint = '↑/↓ select · Enter continue · x logout · Esc close';
+  let hint = '↑/↓ select · Enter login · a add account · x logout · Esc close';
 
   if (wiz.step === 'select_provider') {
     lines.push(style.dim('  Provider             Category            Auth        Description'));
@@ -619,13 +629,14 @@ function renderLoginOverlay(state: TuiState, width: number, maxH: number): strin
     }
     providers.slice(first, first + visibleCount).forEach(([id, st], idx) => {
       const p = getLoginProviderDef(id);
+      const count = st?.accountCount ?? 0;
       const badge =
         st?.expired
           ? style.red('expired  ')
           : st?.source === 'api_key'
-            ? style.green('stored   ')
+            ? style.green((count > 1 ? `stored(${count})` : 'stored').padEnd(9))
             : st?.source === 'oauth'
-              ? style.green('oauth    ')
+              ? style.green((count > 1 ? `oauth(${count})` : 'oauth').padEnd(9))
               : st?.source === 'env'
                 ? style.green('env      ')
                 : st?.source === 'cli_harness'
@@ -642,9 +653,17 @@ function renderLoginOverlay(state: TuiState, width: number, maxH: number): strin
     }
     lines.push('');
 
-    if (wiz.step === 'select_endpoint') {
+    if (wiz.step === 'input_account') {
+      hint = 'Type account label (e.g. acct2) · Enter next · Esc back';
+      const existing = wiz.providerId ? state.authStatusMap[wiz.providerId]?.accountLabels ?? [] : [];
+      if (existing.length > 0) {
+        lines.push(`  ${style.dim('Existing accounts:')} ${style.cyan(existing.join(', '))}`);
+      }
+      lines.push(`  ${style.bold('Account Label:')} ${style.accent(wiz.input)}█`);
+    } else if (wiz.step === 'select_endpoint') {
       hint = '↑/↓ endpoint · Enter choose · Esc back';
       const eps = def?.endpoints ?? [];
+      lines.push(`  ${style.dim('Account:')} ${style.cyan(wiz.accountLabel?.trim() || 'default')}`);
       lines.push(style.dim('  Select endpoint / protocol:'));
       eps.forEach((ep, idx) => {
         const row = `  ${ep.label}${ep.baseUrl ? ` — ${ep.baseUrl}` : ''}`;
@@ -652,11 +671,13 @@ function renderLoginOverlay(state: TuiState, width: number, maxH: number): strin
       });
     } else if (wiz.step === 'input_custom_url') {
       hint = 'Type Base URL · Enter next · Esc back';
+      lines.push(`  ${style.dim('Account:')} ${style.cyan(wiz.accountLabel?.trim() || 'default')}`);
       lines.push(`  ${style.bold('Custom Base URL:')} ${style.accent(wiz.input)}█`);
     } else if (wiz.step === 'input_key') {
       hint = def?.requireApiKey
         ? 'Paste/type API key (masked) · Enter validate & save · Esc back'
         : 'Optional API key (masked) · Enter validate & save · Esc back';
+      lines.push(`  ${style.dim('Account:')} ${style.cyan(wiz.accountLabel?.trim() || 'default')}`);
       lines.push(`  ${style.dim('Endpoint:')} ${style.cyan(wiz.baseUrl)} (${wiz.protocol})`);
       const masked = '•'.repeat(wiz.input.length);
       lines.push(`  ${style.bold('API Key:')} ${style.accent(masked)}█`);

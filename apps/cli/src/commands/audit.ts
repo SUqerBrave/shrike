@@ -93,6 +93,9 @@ export async function runAuditCommand(args: string[]): Promise<number> {
         case 'routing:escalated':
           console.error(`[${ts}] escalate ${ev.unitId} -> auditor_deep: ${ev.reason}`);
           break;
+        case 'provider:quota':
+          console.error(`[${ts}] quota ${ev.group} paused until ${new Date(ev.until).toISOString()} (${ev.agentId})`);
+          break;
         case 'agent:registered':
           console.error(`[${ts}] agent+ ${ev.agentId} [${ev.role}]`);
           break;

@@ -15,7 +15,7 @@ import type { RunStore } from '@shrike/store';
 import type { AgentCoordinator } from './coordinator';
 import type { ShrikeEventBus } from './events';
 import type { RunControl } from './run-control';
-import { runDynamicVerificationStage } from './verifier';
+import { cleanupVerificationCaches, runDynamicVerificationStage } from './verifier';
 
 export interface RunVerifyStageOptions {
   readonly runId: string;
@@ -171,7 +171,11 @@ export async function runVerifyStage(opts: RunVerifyStageOptions): Promise<void>
     try {
       await deferredSandbox.teardown();
     } finally {
-      await bootedTarget?.teardown();
+      try {
+        await bootedTarget?.teardown();
+      } finally {
+        cleanupVerificationCaches(join(opts.runStore.runDir, 'verifications'), opts.runId);
+      }
     }
   }
 }

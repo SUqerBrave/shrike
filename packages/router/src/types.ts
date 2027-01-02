@@ -94,6 +94,7 @@ export interface SessionRecoveryContext {
   readonly status?: number;
   readonly quotaExhausted: boolean;
   readonly cooldownMs: number;
+  readonly credentialOnly?: boolean;
 }
 
 export interface AgentSessionRecovery {
@@ -108,6 +109,7 @@ export interface SendOptions {
 }
 
 export interface AgentSession {
+  readonly quotaPause?: import('./quota').QuotaPause;
   readonly perRequestAdmission?: boolean;
   readonly sessionId: string;
   readonly providerId: string;

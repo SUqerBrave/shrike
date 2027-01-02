@@ -19,6 +19,7 @@ export interface TaskSchedulerOptions {
   readonly control: RunControl;
   readonly maxConcurrent: number;
   readonly maxConcurrentVerifiers?: number;
+  readonly blockedUntil?: (role: StoredTaskSpec['role']) => number | undefined;
 }
 
 export interface TaskSchedulerResult {
@@ -144,7 +145,11 @@ export class TaskScheduler {
     this.queuedIds.add(rec.taskId);
   }
 
+  private quotaTimer?: ReturnType<typeof setTimeout>;
+
   private wakeWaiters(): void {
+    clearTimeout(this.quotaTimer);
+    this.quotaTimer = undefined;
     if (this.waiters.length === 0) return;
     const pending = this.waiters;
     this.waiters = [];
@@ -160,6 +165,7 @@ export class TaskScheduler {
   }
 
   private takeNextRunnable(): StoredTaskRecord | undefined {
+    let wakeAt = Infinity;
     for (let i = 0; i < this.queue.length; i += 1) {
       const candidate = this.queue[i]!;
       if (
@@ -168,9 +174,17 @@ export class TaskScheduler {
       ) {
         continue;
       }
+      const until = this.opts.blockedUntil?.(candidate.role);
+      if (until && until > Date.now()) {
+        wakeAt = Math.min(wakeAt, until);
+        continue;
+      }
       this.queue.splice(i, 1);
       this.queuedIds.delete(candidate.taskId);
       return candidate;
+    }
+    if (Number.isFinite(wakeAt) && !this.quotaTimer) {
+      this.quotaTimer = setTimeout(() => this.wakeWaiters(), Math.min(2_147_483_647, Math.max(1, wakeAt - Date.now())));
     }
     return undefined;
   }
@@ -181,6 +195,7 @@ export class TaskScheduler {
   canStartImmediately(role: StoredTaskSpec['role']): boolean {
     if (this.opts.control.reason) return false;
     if (!this.draining) return false;
+    if ((this.opts.blockedUntil?.(role) ?? 0) > Date.now()) return false;
     if (this.inFlight.size >= this.maxConcurrent) return false;
     if (role === 'poc_verifier' && this.inFlightVerifiers >= this.maxConcurrentVerifiers) {
       return false;

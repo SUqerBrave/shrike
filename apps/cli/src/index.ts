@@ -13,6 +13,7 @@ import { runResumeCommand } from './commands/resume';
 import { runRouterCommand } from './commands/router';
 import { runStatsCommand } from './commands/stats';
 import { runTuiCommand } from './commands/tui';
+import { runWebCommand } from './commands/web';
 
 function printHelp(): void {
   console.log(`Shrike — Defensive White-box AppSec Audit & Dynamic Verification CLI
@@ -33,6 +34,7 @@ Usage:
   shrike bench list|run|import|compare [options]
   shrike confirm <run-id> [--runs-dir <dir>] [--set <id>=protected|unprotected[:evidence]]
   shrike stats [run-id] [--runs-dir <dir>] [--json]
+  shrike web [--runs-dir <dir>] [--port 4888] [--host 127.0.0.1]
   shrike resume [run-id] [--max-budget <usd>] [--runs-dir <dir>] [--verify auto|dynamic|static-only] [--patch]
   shrike continue [run-id] <agent-id> [--extra-turns <n>] [--prompt <text>] [--max-budget <usd>] [--runs-dir <dir>]
   shrike patch list <run-id> [--runs-dir <dir>] [--status approved|withheld]
@@ -86,6 +88,8 @@ async function main(): Promise<number> {
       return await runConfirmCommand(args.slice(1));
     case 'stats':
       return runStatsCommand(args.slice(1));
+    case 'web':
+      return await runWebCommand(args.slice(1));
     case 'resume':
       return await runResumeCommand(args.slice(1));
     case 'continue':

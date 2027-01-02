@@ -66,10 +66,28 @@ fn detect_language(path: &Path) -> Option<&'static str> {
     }
 }
 
+const MAX_SOURCE_FILE_BYTES: u64 = 1_048_576; // 1 MiB: skip minified bundles / generated dumps
+const MAX_INDEXED_FILES: usize = 5_000;
+
 fn should_skip_dir(name: &str) -> bool {
     matches!(
         name,
-        ".git" | "node_modules" | "dist" | "target" | ".shrike" | "__pycache__" | ".venv" | "vendor"
+        ".git"
+            | "node_modules"
+            | "dist"
+            | "target"
+            | ".shrike"
+            | "__pycache__"
+            | ".venv"
+            | "venv"
+            | "vendor"
+            | ".next"
+            | ".nuxt"
+            | ".cache"
+            | ".playwright-cli"
+            | ".scout"
+            | "coverage"
+            | "wordlists"
     )
 }
 
@@ -83,28 +101,81 @@ fn matches_ignore(rel: &str, patterns: &[String]) -> bool {
     false
 }
 
+fn collect_git_files(root: &Path, ignore: &[String]) -> Option<Vec<PathBuf>> {
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for raw in output.stdout.split(|b| *b == 0) {
+        if raw.is_empty() || out.len() >= MAX_INDEXED_FILES {
+            continue;
+        }
+        let Ok(rel) = std::str::from_utf8(raw) else {
+            continue;
+        };
+        if rel.split('/').any(should_skip_dir) || matches_ignore(rel, ignore) {
+            continue;
+        }
+        let path = root.join(rel);
+        if detect_language(&path).is_none() {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SOURCE_FILE_BYTES {
+            continue;
+        }
+        out.push(path);
+    }
+    out.sort();
+    Some(out)
+}
+
 fn collect_files(root: &Path, dir: &Path, ignore: &[String], out: &mut Vec<PathBuf>) {
+    if out.len() >= MAX_INDEXED_FILES {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
     paths.sort();
     for path in paths {
+        if out.len() >= MAX_INDEXED_FILES {
+            return;
+        }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
         if path.is_dir() {
-            if should_skip_dir(name) {
+            if should_skip_dir(name) || matches_ignore(&rel, ignore) {
                 continue;
             }
             collect_files(root, &path, ignore, out);
         } else if detect_language(&path).is_some() {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            if !matches_ignore(&rel, ignore) {
-                out.push(path);
+            if matches_ignore(&rel, ignore) {
+                continue;
             }
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if meta.len() > MAX_SOURCE_FILE_BYTES {
+                continue;
+            }
+            out.push(path);
         }
     }
 }
@@ -168,8 +239,11 @@ pub fn index_repository(options: &IndexOptions) -> Result<Vec<AuditUnit>, String
     let root = fs::canonicalize(&options.root)
         .map_err(|e| format!("Failed to access root {}: {e}", options.root.display()))?;
 
-    let mut file_paths = Vec::new();
-    collect_files(&root, &root, &options.ignore_globs, &mut file_paths);
+    let mut file_paths = collect_git_files(&root, &options.ignore_globs).unwrap_or_else(|| {
+        let mut walked = Vec::new();
+        collect_files(&root, &root, &options.ignore_globs, &mut walked);
+        walked
+    });
 
     let mut files: BTreeMap<String, FileInfo> = BTreeMap::new();
     for path in file_paths {

@@ -182,6 +182,10 @@ describe('OMP-style @shrike/tui helpers, composer, overlays, and Model Hub', () 
     expect(displayWidth('\x1b[32m你好\x1b[0m')).toBe(4);
     expect(stripAnsi(truncateWidth('你好世界测试', 6))).toBe('你好…');
     expect(matchSlashCommands('/mod').map((c) => c.name)).toContain('/models');
+    expect(matchSlashCommands('/q')[0]?.name).toBe('/quit');
+    expect(matchSlashCommands('/m')[0]?.name).toBe('/models');
+    expect(matchSlashCommands('/d')[0]?.name).toBe('/discover');
+    expect(matchSlashCommands('/s')[0]?.name).toBe('/sessions');
     expect(matchSlashCommands('/audit foo')).toEqual([]);
 
     const keys = parseKeypress('\x1b[A\x1b[B\x1b[5~\x1b[6~\x10\x0f\x02\x07\x04\x03/');
@@ -462,6 +466,8 @@ describe('OMP-style @shrike/tui helpers, composer, overlays, and Model Hub', () 
       const model = { providerId: 'mock', modelId: 'example' };
       bus.emit({ type: 'agent:registered', agentId: 'a', parentId: 'root', role: 'smol', name: 'a', status: 'running' });
       bus.emit({ type: 'agent:turn', agentId: 'a', turn: 1, maxTurns: 2, ...model });
+      bus.emit({ type: 'provider:quota', group: 'shared', until: Date.now() + 5900000, agentId: 'a' });
+      expect(stripAnsi(renderFrame(ctrl.state, 100, 24))).toMatch(/额度等待 · 01:38:\d{2} shared/);
       bus.emit({ type: 'provider:response', status: 429, ...model });
       bus.emit({ type: 'agent:text', agentId: 'a', text: 'retry', retryAttempt: 1 });
       bus.emit({ type: 'provider:response', status: 429, remainingRequests: 0, requestLimit: 20, ...model });
@@ -480,6 +486,7 @@ describe('OMP-style @shrike/tui helpers, composer, overlays, and Model Hub', () 
       expect(ctrl.state.modelHubTab).toBe('requests');
       bus.emit(start);
       expect(ctrl.state.requestStats.size).toBe(0);
+      expect(ctrl.state.quotaWindows.size).toBe(0);
     } finally {
       ctrl.dispose();
     }

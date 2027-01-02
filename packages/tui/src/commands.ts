@@ -6,7 +6,7 @@ export interface SlashCommandDef {
 
 export const SLASH_COMMANDS: readonly SlashCommandDef[] = [
   { name: '/audit', args: '[path] [--verify auto|dynamic|static-only] [--deep]', description: '启动白盒代码审计（--deep 强制全量直入 auditor_deep）' },
-  { name: '/login', args: '[provider]', description: '登录或切换 LLM 订阅 / API Provider（凭据仅存 ~/.shrike/auth.db）' },
+  { name: '/login', args: '[provider] [account]', description: '登录或添加多账号 Provider 凭据（如 /login opencode_go acct2，额度用尽自动轮换）' },
   { name: '/logout', args: '[provider]', description: '注销已保存的 Provider 凭据' },
   { name: '/requests', description: '查看统计并调整 Provider 限流、重试与恢复策略（s 保存）' },
   { name: '/cancel', description: '取消当前审计，保留已记录的结果' },
@@ -37,8 +37,14 @@ export function matchSlashCommands(composerText: string): SlashCommandDef[] {
   if (composerText.includes(' ')) return [];
   if (firstToken === '/') return [...SLASH_COMMANDS];
   const prefix = firstToken.slice(1);
-  return SLASH_COMMANDS.filter((c) => {
+  const exact: SlashCommandDef[] = [];
+  const startsWith: SlashCommandDef[] = [];
+  const includes: SlashCommandDef[] = [];
+  for (const c of SLASH_COMMANDS) {
     const bare = c.name.slice(1);
-    return bare.startsWith(prefix) || bare.includes(prefix);
-  });
+    if (bare === prefix) exact.push(c);
+    else if (bare.startsWith(prefix)) startsWith.push(c);
+    else if (bare.includes(prefix)) includes.push(c);
+  }
+  return [...exact, ...startsWith, ...includes];
 }

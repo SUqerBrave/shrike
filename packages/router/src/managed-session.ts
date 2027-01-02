@@ -9,7 +9,8 @@ import type {
   ResponseObserver,
   SendOptions,
 } from './types';
-import type { RetryBudget } from './retry-policy';
+import { getRetryAfterMsFromHeaders, type RetryBudget } from './retry-policy';
+import { isQuotaResponse, quotaKey, resetDelay, type QuotaPause, type QuotaWindows } from './quota';
 import { ProviderRequestLimiter } from './request-limiter';
 import type { ProviderSlotBroker } from './provider-slots-protocol';
 
@@ -21,6 +22,8 @@ export interface RecoveryModelTarget {
 }
 
 interface ManagedSessionOptions {
+  readonly quotas?: QuotaWindows;
+  readonly pauseOnQuota?: () => boolean;
   readonly session: AgentSession;
   readonly target: RecoveryModelTarget;
   readonly targetIndex: number;
@@ -35,6 +38,13 @@ interface ManagedSessionOptions {
   readonly getRequestLimit: (providerId: string) => number | undefined;
   readonly getCooldown: (ref: string) => number | undefined;
   readonly noteCooldown: (ref: string, until: number) => void;
+  readonly getCredentialCooldown?: (credentialId: number) => number | undefined;
+  readonly noteCredentialCooldown?: (credentialId: number, until: number) => void;
+  readonly getProviderQuotaPause?: (
+    providerId: string,
+    provider: ProviderConfig,
+    currentCredentialId?: number,
+  ) => QuotaPause | undefined;
   readonly limiter: ProviderRequestLimiter;
   readonly slotBroker?: ProviderSlotBroker;
   readonly signal?: AbortSignal;
@@ -69,6 +79,20 @@ export class ManagedAgentSession implements AgentSession {
       ? AbortSignal.any([options.signal, this.lifetime.signal])
       : this.lifetime.signal;
     this.signal.addEventListener('abort', () => void this.current.cancel(), { once: true });
+  }
+
+  get quotaPause() {
+    if (this.options.pauseOnQuota?.() === false) return;
+    if (this.options.getProviderQuotaPause) {
+      return this.options.getProviderQuotaPause(
+        this.providerId,
+        this.currentTarget.provider,
+        this.currentCredentialId,
+      );
+    }
+    return this.options.quotas?.current(
+      quotaKey(this.providerId, this.currentTarget.provider, this.currentCredentialId),
+    );
   }
 
   get providerId(): string {
@@ -107,6 +131,9 @@ export class ManagedAgentSession implements AgentSession {
     let size = 0;
     let attempt = 0;
     let queueTimeout = false;
+    let responseStatus = 0;
+    let quotaResponse = false;
+    let resetMs: number | undefined;
     const acquire = async (body: string, reserve: number, runtimeSignal?: AbortSignal) => {
       release?.(actual);
       release = undefined;
@@ -141,6 +168,8 @@ export class ManagedAgentSession implements AgentSession {
           }
         }
         signal.throwIfAborted();
+        // A sibling may have closed the window while we queued for a slot.
+        if (this.quotaPause) throw new Error('Provider quota paused');
         if (Date.now() >= end) throw new Error('Agent wall-clock deadline reached');
       } catch (error) {
         if (queueEnd < deadlineMs && Date.now() >= queueEnd) {
@@ -151,6 +180,9 @@ export class ManagedAgentSession implements AgentSession {
       }
     };
     const observe: ResponseObserver = (status, headers, quotaExhausted) => {
+      responseStatus = status;
+      quotaResponse = Boolean(quotaExhausted);
+      resetMs = getRetryAfterMsFromHeaders(headers);
       if (policy && !quotaExhausted) release?.feedback?.(rateFeedback(status, headers));
       onResponse?.(status, headers);
     };
@@ -164,6 +196,15 @@ export class ManagedAgentSession implements AgentSession {
       for await (const event of session.send(input, observe, deadlineMs, perRequest ? { beforeRequest: acquire } : undefined)) {
         if (event.type === 'error') {
           failed = true;
+          if (this.options.pauseOnQuota?.() !== false &&
+              (quotaResponse || event.payload.quotaExhausted || isQuotaResponse(responseStatus, event.payload.message))) {
+            const delay = resetMs ?? resetDelay(event.payload.message);
+            if (delay) {
+              this.options.quotas?.pause(quotaKey(provider, target.provider, this.currentCredentialId), delay);
+              yield { ...event, payload: { ...event.payload, quotaExhausted: true } };
+              continue;
+            }
+          }
           if (queueTimeout) {
             yield { ...event, payload: { ...event.payload, retryable: false, queueTimeout } };
             continue;
@@ -201,6 +242,17 @@ export class ManagedAgentSession implements AgentSession {
     const fromRef = this.currentTarget.ref;
     const mayRotate = context.quotaExhausted || [401, 402, 403, 429].includes(context.status ?? 0);
     if (mayRotate && this.currentCredentialId !== undefined) {
+      const currentKey = quotaKey(
+        this.currentTarget.providerId,
+        this.currentTarget.provider,
+        this.currentCredentialId,
+      );
+      if (this.options.noteCredentialCooldown && !this.options.quotas?.current(currentKey)) {
+        this.options.noteCredentialCooldown(
+          this.currentCredentialId,
+          Date.now() + Math.max(1000, context.cooldownMs),
+        );
+      }
       let credentialIds: readonly number[] = [];
       try {
         credentialIds = this.options.listCredentialIds(this.currentTarget.providerId);
@@ -208,13 +260,27 @@ export class ManagedAgentSession implements AgentSession {
         credentialIds = [];
       }
       for (const credentialId of credentialIds) {
-        if (this.usedCredentialIds.has(credentialId)) continue;
+        if (credentialId === this.currentCredentialId) continue;
+        if (
+          this.options.quotas?.current(
+            quotaKey(this.currentTarget.providerId, this.currentTarget.provider, credentialId),
+          )
+        ) {
+          continue;
+        }
+        if (this.options.getCredentialCooldown) {
+          if ((this.options.getCredentialCooldown(credentialId) ?? 0) > Date.now()) continue;
+        } else if (this.usedCredentialIds.has(credentialId)) {
+          continue;
+        }
         const next = await this.trySpawn(this.currentTarget, credentialId, context.budget);
         if (!next) continue;
         await this.activate(next, this.currentTarget, this.currentTargetIndex, credentialId, true);
         return { kind: 'credential', fromRef, toRef: fromRef };
       }
     }
+
+    if (context.credentialOnly) return undefined;
 
     this.options.noteCooldown(fromRef, Date.now() + Math.max(1000, context.cooldownMs));
     for (let index = this.currentTargetIndex + 1; index < this.options.candidates.length; index++) {

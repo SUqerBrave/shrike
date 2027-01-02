@@ -77,7 +77,7 @@ export async function continueAgent(opts: ContinueAgentOptions): Promise<Continu
     }
 
     const checkpoint = runStore.loadAgentCheckpoint(task.agentId);
-    if (!checkpoint || checkpoint.history.length === 0) {
+    if (!checkpoint || (!checkpoint.history.length && !checkpoint.pendingInput)) {
       throw new Error(
         `No conversation checkpoint found for agent "${task.agentId}". ` +
         `This agent either ran before checkpointing was enabled or used a runtime that does not export history. ` +

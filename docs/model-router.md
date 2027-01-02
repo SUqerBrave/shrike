@@ -162,4 +162,7 @@ requestLimits:
 - **瞬态错误**（429 速率限制、5xx、`streamIdleTimeout`）：使用带 jitter 的指数退避；同时读取 `retry-after-ms`、`retry-after`、`x-ratelimit-reset-ms` 与 `x-ratelimit-reset`，服务端等待提示优先。同一轮内跨凭据、跨模型累计的退避时间将超过 `retry.maxWaitMs` 时先尝试凭据或模型恢复，无法恢复则 fail-fast；设为 0 可取消等待上限。退避等待可由 Session 的 AbortSignal 中断。
 - **分层恢复**：同一 turn 内先按策略重试当前模型；账号/配额错误可遍历未使用的同 Provider 凭据；同模型预算耗尽或等待过长时切换同 `policyZone` 的下一个 `fallbackChain` 节点。每个模型单独计算尝试次数，恢复时跳过冷却中的候选模型。API Session 会迁移 user/assistant/tool 历史。已有对话历史时会跳过无法导入历史的 Harness。主模型冷却到期后可在下一轮恢复。
 - **重放安全**：已返回 server-side tool result、context overflow 或 payload 过大的失败 turn 不做整轮重放；普通流式 tool call 只有在 Agent 尚未执行它时才可重试。Brief、finding dedupe 与主 Agent Loop 使用同一恢复策略。
-- **账户配额耗尽**（Billing / Quota Exhausted）：`pauseOnQuotaExhausted=true` 时不在当前凭据上盲目等待，但仍可尝试其他凭据或同域 fallback；没有可用恢复路径时返回原始配额错误。
+- **账户配额耗尽**。默认开启 `retry.pauseOnQuotaExhausted`。收到明确的配额错误（包括 OpenCode Go 的 `GoUsageLimitError`）且能确定恢复时间时，同一个 ModelRouter 下共享额度的请求暂停。优先使用响应头中的等待时间，缺少响应头时解析消息中的 `resets in 1h 38m` 等时长。没有重置时间时沿用原有错误恢复策略。
+- **分组**。优先按 `providers.<id>.rateLimitGroup`，其次按 `apiKeyEnv` 的变量名，最后按 Provider ID。多个别名共用同一额度时可以显式配置相同的组名。不同账号共用变量名时，应显式配置不同组名。分组不会改变策略域或共享凭据。
+- **暂停与恢复**。队列保留受影响的任务。已运行的 Agent 释放请求槽位，保留会话，并将当前历史和待发送输入写入检查点。TUI 底栏显示倒计时。到期后在同一轮重试，等待时间不计入 `retry.maxWaitMs`，仍受显式配置的 Agent 墙钟时限约束。使用 `/cancel` 可中断等待。自动重试要求进程保持运行，退出后不会在后台自动重启，运行中的倒计时也不跨进程共享。
+- **备用模型**。原生 Anthropic 和需要凭据的 OpenAI 兼容备用 API 未配置凭据时，直接跳过该候选。自托管的匿名接口和本地命令行运行时保留自己的认证方式。

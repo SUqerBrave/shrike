@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runContinueCommand } from '../apps/cli/src/commands/continue';
-import { continueAgent, runAgentLoop } from '../packages/core/src';
+import { continueAgent, runAgentLoop, ShrikeEventBus } from '../packages/core/src';
 import { ToolBus } from '../packages/mcp-server/src';
 import { ModelRouter, serializeShrikeConfigYaml, type AgentHistoryEntry, type AgentInputMessage, type AgentSession, type AgentTurnEvent } from '../packages/router/src';
 import { ShrikeConfigSchema, type AuditBrief, type AuditUnit } from '../packages/schema/src';
@@ -255,6 +255,44 @@ describe('agent checkpoint and continueAgent', () => {
       router.spawnForRole = async () => makeMockSession({ script: [{ text: 'done' }] });
       const result = await continueAgent({ ...opts, router });
       expect(result.stopReason).toBe('done_no_tools');
+      expect(store.loadAgentCheckpoint(opts.agentId)).toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
+  test('quota wait checkpoints the pending input before retry and clears it after success', async () => {
+    const opts = await createPausedRun();
+    const store = RunStore.openExisting(opts.runsDir, opts.runId);
+    const eventBus = new ShrikeEventBus();
+    const session = makeMockSession({ script: [{ text: 'done' }] });
+    const send = session.send.bind(session);
+    const inputs: AgentInputMessage[] = [];
+    session.send = async function* (input, onResponse) {
+      inputs.push(input);
+      if (inputs.length === 1) {
+        onResponse?.(429, new Headers({ 'retry-after-ms': '60' }));
+        yield { type: 'error', payload: { message: 'HTTP 429: GoUsageLimitError' }, timestampMs: Date.now() };
+        return;
+      }
+      yield* send(input);
+    };
+    const router = new ModelRouter(opts.config, { openai_compat: {
+      kind: 'openai_compat',
+      async healthCheck() { return { ok: true, latencyMs: 0 }; },
+      async spawnSession() { return session; },
+    } });
+    let saved: ReturnType<RunStore['loadAgentCheckpoint']> | undefined;
+    eventBus.subscribe(ev => {
+      if (ev.type === 'provider:quota') saved = store.loadAgentCheckpoint(opts.agentId);
+    });
+    try {
+      const result = await continueAgent({ ...opts, router, eventBus });
+      expect(saved?.stopReason).toBe('quota_wait');
+      expect(saved?.pendingInput).toEqual(inputs[0]);
+      expect(inputs).toHaveLength(2);
+      expect(inputs[1]).toEqual(inputs[0]);
+      expect(result.completed).toBe(true);
       expect(store.loadAgentCheckpoint(opts.agentId)).toBeNull();
     } finally {
       store.close();

@@ -57,9 +57,10 @@ export interface TuiAutoAuditOptions {
 }
 
 export interface LoginWizardState {
-  step: 'select_provider' | 'select_endpoint' | 'input_custom_url' | 'input_key' | 'validating';
+  step: 'select_provider' | 'input_account' | 'select_endpoint' | 'input_custom_url' | 'input_key' | 'validating';
   selectedProviderIdx: number;
   providerId?: string;
+  accountLabel?: string;
   selectedEndpointIdx: number;
   baseUrl: string;
   protocol: 'openai' | 'anthropic';
@@ -71,6 +72,8 @@ export interface AuthStatusSummary {
   source: string;
   detail: string;
   expired?: boolean;
+  accountCount?: number;
+  accountLabels?: string[];
 }
 
 export interface TuiAgentItem {
@@ -162,6 +165,7 @@ export interface TuiState {
   configDirty: boolean;
   modelHubTab: ModelHubTab;
   requestStats: Map<string, ModelRequestStats>;
+  quotaWindows: Map<string, number>;
   requestOffset: number;
   selectedRequestSettingIdx: number;
   selectedRoleIdx: number;

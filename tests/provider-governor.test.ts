@@ -202,3 +202,57 @@ test('rate feedback on an HTTP 429 suppresses immediate stream fallback and cool
     server.stop(true);
   }
 });
+
+test('Go quota HTTP response releases the request slot and retries once after reset', async () => {
+  const received: unknown[] = [];
+  const times: number[] = [];
+  const server = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    async fetch(req) {
+      times.push(Date.now());
+      received.push((await req.json() as { messages: unknown[] }).messages);
+      if (received.length === 1) {
+        return Response.json({
+          error: { type: 'GoUsageLimitError', message: 'OpenCode Go usage limit reached (5-hour, resets in 1h 38m)' },
+        }, { status: 429, headers: { 'retry-after-ms': '80' } });
+      }
+      const chunk = { choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] };
+      return new Response('data: ' + JSON.stringify(chunk) + '\n\ndata: [DONE]\n\n', {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    },
+  });
+  const { config } = loadConfig(example);
+  const provider = config.providers.local_utility!;
+  provider.baseUrl = 'http://127.0.0.1:' + server.port;
+  provider.capabilities = { disableStreamingFallback: true };
+  provider.rateLimitGroup = 'test-go';
+  config.requestLimits = RequestLimitsConfigSchema.parse({
+    rateLimits: { 'test-go': { burst: 4, requestsPerMinute: 60 } },
+  });
+  const limiter = new ProviderRequestLimiter();
+  const router = new ModelRouter(config, undefined, { requestLimiter: limiter, slotBroker: false });
+  const session = await router.spawnForRole('sast_triage', {
+    agentId: 'quota', runId: 'test', systemPrompt: 'test', workspacePath: process.cwd(),
+    workspaceMode: 'readonly', allowedTools: [],
+  });
+  try {
+    const waits: number[] = [];
+    const result = await new TurnRecovery({
+      session, retryMaxWaitMs: 5,
+      onQuotaWait: pause => {
+        expect(pause.group).toBe('test-go');
+        expect(limiter.governor.snapshots()[0]?.active).toBe(0);
+        waits.push(pause.until);
+      },
+    }).run({ role: 'user', content: 'hello' });
+    expect(result.text).toBe('ok');
+    expect(waits).toHaveLength(1);
+    expect(times).toHaveLength(2);
+    expect(times[1]!).toBeGreaterThanOrEqual(waits[0]!);
+    expect(received[0]).toEqual(received[1]);
+  } finally {
+    await session.close();
+    server.stop(true);
+  }
+});

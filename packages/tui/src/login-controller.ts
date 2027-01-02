@@ -3,6 +3,7 @@ import {
   buildProviderConfigFromLogin,
   getDefaultAuthStore,
   getLoginProviderDef,
+  listProviderCredentialCandidates,
   maskSecret,
   registerLoggedInProviderInConfig,
   resolveProviderAuth,
@@ -26,23 +27,32 @@ export class LoginOverlayController {
   constructor(private readonly host: LoginControllerHost) {}
 
   refreshAuthStatus(): void {
-    const map: Record<string, { source: string; detail: string; expired?: boolean }> = {};
+    const map: Record<string, { source: string; detail: string; expired?: boolean; accountCount?: number; accountLabels?: string[] }> = {};
     const store = this.host.authStore;
+    const accountInfo = (id: string): { accountCount?: number; accountLabels?: string[] } => {
+      try {
+        const creds = listProviderCredentialCandidates(id, store);
+        return { accountCount: creds.length, accountLabels: creds.map((c) => c.accountLabel) };
+      } catch {
+        return {};
+      }
+    };
     for (const def of BUILTIN_LOGIN_PROVIDERS) {
       const cfg = this.host.state.config.providers[def.id] ?? buildProviderConfigFromLogin(def);
       const res = resolveProviderAuth(def.id, cfg, store);
-      map[def.id] = { source: res.source, detail: res.detail, expired: res.expired };
+      map[def.id] = { source: res.source, detail: res.detail, expired: res.expired, ...accountInfo(def.id) };
     }
     for (const [pid, cfg] of Object.entries(this.host.state.config.providers)) {
       const res = resolveProviderAuth(pid, cfg, store);
-      map[pid] = { source: res.source, detail: res.detail, expired: res.expired };
+      map[pid] = { source: res.source, detail: res.detail, expired: res.expired, ...accountInfo(pid) };
     }
     this.host.state.authStatusMap = map;
     this.host.notify();
   }
 
-  async openLoginOverlay(providerId?: string): Promise<void> {
+  async openLoginOverlay(providerId?: string, accountLabel?: string): Promise<void> {
     this.refreshAuthStatus();
+    const normalizedLabel = accountLabel?.trim() || 'default';
     if (providerId) {
       const idx = Object.keys(this.host.state.authStatusMap).indexOf(providerId);
       const def = getLoginProviderDef(providerId);
@@ -51,6 +61,7 @@ export class LoginOverlayController {
           step: 'select_provider',
           selectedProviderIdx: idx,
           providerId,
+          accountLabel: normalizedLabel,
           selectedEndpointIdx: 0,
           baseUrl: def?.defaultBaseUrl ?? '',
           protocol: def?.defaultProtocol ?? 'openai',
@@ -71,6 +82,7 @@ export class LoginOverlayController {
     this.host.state.loginWizard = {
       step: 'select_provider',
       selectedProviderIdx: 0,
+      accountLabel: normalizedLabel,
       selectedEndpointIdx: 0,
       baseUrl: '',
       protocol: 'openai',
@@ -143,7 +155,7 @@ export class LoginOverlayController {
       store.saveCredential({
         providerId: def.id,
         type: 'cli_harness',
-        accountLabel: 'default',
+        accountLabel: wiz.accountLabel?.trim() || 'default',
         accessToken: '',
         metadata: { cliPath: found },
       });
@@ -196,6 +208,7 @@ export class LoginOverlayController {
     }
 
     const store = this.host.authStore ?? getDefaultAuthStore();
+    const accountLabel = wiz.accountLabel?.trim() || 'default';
     try {
       const updated = registerLoggedInProviderInConfig(this.host.state.config, def, {
         baseUrl,
@@ -204,7 +217,7 @@ export class LoginOverlayController {
       store.saveCredential({
         providerId: def.id,
         type: 'api_key',
-        accountLabel: 'default',
+        accountLabel,
         accessToken: apiKey,
         baseUrl,
         metadata: { protocol, modelsCount: validation.modelsCount },
@@ -218,14 +231,18 @@ export class LoginOverlayController {
       return;
     }
 
+    this.host.state.quotaWindows.clear();
     this.refreshAuthStatus();
+    const count = this.host.state.authStatusMap[def.id]?.accountCount ?? 1;
+    const rotateNote = count > 1 ? ` · ${count} accounts, auto-rotate enabled` : '';
     const masked = maskSecret(apiKey);
     const saveHint = this.host.state.configDirty ? ' (press [s] to save config)' : '';
-    this.host.state.statusNotice = `Logged in "${def.id}" (${masked}) · ${validation.modelsCount} models${saveHint}`;
+    this.host.state.statusNotice = `Logged in "${def.id}" [account=${accountLabel}] (${masked}) · ${validation.modelsCount} models${rotateNote}${saveHint}`;
     this.host.appendBlock(
       'assistant',
       [
         `Credential stored in ${store.dbPath} (0600) — no secrets written to config.yml`,
+        `Account: ${accountLabel}${rotateNote}`,
         `Key: ${masked}  ·  ${validation.detail}`,
       ],
       `Logged in: ${def.id}`,
@@ -259,10 +276,19 @@ export class LoginOverlayController {
       } else if (key.name === 'down') {
         wiz.selectedProviderIdx = (wiz.selectedProviderIdx + 1) % providerIds.length;
         wiz.message = undefined;
+      } else if (key.char === 'a' && def) {
+        const existing = new Set(this.host.state.authStatusMap[def.id]?.accountLabels ?? []);
+        let n = Math.max(2, existing.size + 1);
+        while (existing.has(`account-${n}`)) n += 1;
+        wiz.providerId = def.id;
+        wiz.step = 'input_account';
+        wiz.input = `account-${n}`;
+        wiz.message = undefined;
       } else if (key.char === 'x' && def) {
         this.logoutProvider(def.id);
         return;
       } else if (key.name === 'enter' && def) {
+        wiz.accountLabel = 'default';
         await this.advanceLoginFromProvider(def);
       }
       this.host.notify();
@@ -272,6 +298,25 @@ export class LoginOverlayController {
     const def = wiz.providerId ? getLoginProviderDef(wiz.providerId) : undefined;
     if (!def) {
       wiz.step = 'select_provider';
+      this.host.notify();
+      return;
+    }
+
+    if (wiz.step === 'input_account') {
+      if (key.name === 'escape') {
+        wiz.step = 'select_provider';
+        wiz.input = '';
+        wiz.message = undefined;
+      } else if (key.name === 'backspace') {
+        wiz.input = wiz.input.slice(0, -1);
+      } else if (key.name === 'enter') {
+        wiz.accountLabel = wiz.input.trim() || 'default';
+        wiz.input = '';
+        wiz.message = undefined;
+        await this.advanceLoginFromProvider(def);
+      } else if (key.name === 'char' && key.char) {
+        wiz.input += key.char;
+      }
       this.host.notify();
       return;
     }

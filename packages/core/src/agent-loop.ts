@@ -119,16 +119,21 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
   const persistCheckpoint = (stopReason?: string) => {
     try {
       const history = opts.session.exportHistory?.();
-      if (!history || history.length === 0) return;
+      if (!history?.length && stopReason !== 'quota_wait') return;
       opts.toolContext.runStore.saveAgentCheckpoint({
         agentId: opts.toolContext.agentId,
         turn: turns,
         stopReason,
-        history: [...history],
+        history: [...(history ?? [])],
         pendingInput: pendingInputs[0],
       });
     } catch {
-      // Checkpoint persistence is best-effort and must not abort the audit loop.
+      if (stopReason === 'quota_wait') {
+        opts.eventBus?.emit({
+          runId: opts.runId, type: 'agent:text', agentId: opts.toolContext.agentId,
+          text: '额度等待前无法写入检查点。当前会话仍保留在内存中，请保持进程运行。',
+        });
+      }
     }
   };
   const recordResponse = (session: AgentSession, status: number, headers: Headers) => {
@@ -167,6 +172,12 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<AgentLoopRes
       ? loopStartedMs + opts.maxWallClockSec * 1000
       : undefined,
     onResponse: recordResponse,
+    onQuotaWait: ({ group, until }) => {
+      persistCheckpoint('quota_wait');
+      opts.eventBus?.emit({
+        type: 'provider:quota', runId: opts.runId, agentId: opts.toolContext.agentId, group, until,
+      });
+    },
     onTextDelta: (accumulated) => {
       const now = Date.now();
       if (now - lastStreamTextMs < STREAM_THROTTLE_MS) return;

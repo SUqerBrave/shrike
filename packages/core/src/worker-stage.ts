@@ -246,6 +246,7 @@ export async function runWorkerStage(opts: RunWorkerStageOptions): Promise<RunWo
     coordinator: opts.coordinator,
     control: opts.control,
     maxConcurrent: opts.config.budget.maxConcurrentAgents,
+    blockedUntil: role => opts.router.getQuotaPause(role)?.until,
     maxConcurrentVerifiers: dispatchCfg.maxConcurrentVerifiers,
   });
 

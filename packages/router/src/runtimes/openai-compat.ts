@@ -1,3 +1,4 @@
+import { isQuotaResponse } from '../quota';
 import type { ProviderCapabilities, ProviderConfig } from '@shrike/schema';
 import { resolveProviderAuth, type AuthStore } from '../auth-store';
 import {
@@ -65,14 +66,6 @@ interface OpenAIResponseChunk {
 
 function normalizeBaseUrl(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, '');
-}
-
-function isQuotaError(status: number, body: string): boolean {
-  if (status === 402) return true;
-  if (status === 429 && /quota|insufficient_quota|billing|credit/i.test(body)) {
-    return true;
-  }
-  return false;
 }
 
 function stripCachePoint(prompt: string, marker = '<cache_point>'): string {
@@ -291,7 +284,7 @@ class OpenAICompatSession implements AgentSession {
       } catch (streamErr) {
         streamController.abort();
         const admissionBlocked = options?.beforeRequest && streamErr instanceof Error &&
-          /^(HTTP (?:429|503)|Provider queue timeout|Agent wall-clock)/.test(streamErr.message);
+          /^(HTTP (?:429|503)|Provider queue timeout|Provider quota paused|Agent wall-clock)/.test(streamErr.message);
         if (this.caps.disableStreamingFallback && !controller.signal.aborted && !admissionBlocked) {
           yield {
             type: 'warning',
@@ -385,7 +378,7 @@ class OpenAICompatSession implements AgentSession {
     });
     if (!res.ok) {
       const errText = await res.text();
-      const quotaExhausted = isQuotaError(res.status, errText);
+      const quotaExhausted = isQuotaResponse(res.status, errText);
       onResponse?.(res.status, res.headers, quotaExhausted);
       if (quotaExhausted) {
         yield {

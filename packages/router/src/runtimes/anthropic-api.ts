@@ -1,3 +1,4 @@
+import { isQuotaResponse } from '../quota';
 import type { ProviderConfig } from '@shrike/schema';
 import { resolveProviderAuth, type AuthStore } from '../auth-store';
 import type {
@@ -248,7 +249,7 @@ class AnthropicApiSession implements AgentSession {
         this.messages.length = prevMsgLen;
         this.history.length = prevHistoryLen;
         const errText = await res.text();
-        const quotaExhausted = res.status === 402 || /credit balance|quota/i.test(errText);
+        const quotaExhausted = isQuotaResponse(res.status, errText) || /credit balance|quota/i.test(errText);
         onResponse?.(res.status, res.headers, quotaExhausted);
         yield {
           type: 'error',

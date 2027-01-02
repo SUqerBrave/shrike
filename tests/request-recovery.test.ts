@@ -561,3 +561,258 @@ test('retry must reserve another attempt before sending', async () => {
   expect(reservations).toBe(2);
   expect(sends).toBe(1);
 });
+
+test('quota window pauses aliases, bypasses transient wait cap, and retries the same input', async () => {
+  const { config } = loadConfig(EXAMPLE_CONFIG);
+  config.modelRoles.auditor_deep!.primary = 'anthropic_api/test';
+  config.modelRoles.brief_architect!.primary = 'openai_api/test';
+  config.providers.openai_api!.apiKeyEnv = config.providers.anthropic_api!.apiKeyEnv;
+  config.retry.maxWaitMs = 1;
+  const sends: string[] = [];
+  const runtime: AgentRuntime = {
+    kind: 'openai_compat',
+    async healthCheck() { return { ok: true, latencyMs: 1 }; },
+    async spawnSession(spec) {
+      return {
+        ...textSession('mock', spec.modelId),
+        async *send(input, response) {
+          sends.push(JSON.stringify(input));
+          if (sends.length === 1) {
+            response?.(429, new Headers({ 'retry-after-ms': '100' }));
+            yield { type: 'error', payload: { message: 'HTTP 429: GoUsageLimitError (resets in 1h 38m)' }, timestampMs: Date.now() };
+          } else {
+            yield { type: 'text_delta', payload: { text: 'ok' }, timestampMs: Date.now() };
+          }
+        },
+      };
+    },
+  };
+  const router = new ModelRouter(config, allRuntimes(runtime));
+  const session = await router.spawnForRole('auditor_deep', baseSpec());
+  const sibling = await router.spawnForRole('brief_architect', baseSpec('alias'));
+  const input = { role: 'user', content: 'hello' } as const;
+  const paused = Promise.withResolvers<number>();
+  const first = new TurnRecovery({ session, onQuotaWait: p => paused.resolve(p.until) }).run(input);
+  const until = await paused.promise;
+  expect(router.getQuotaPause('brief_architect')?.until).toBe(until);
+  expect(router.getQuotaPause('sast_triage')).toBeUndefined();
+  const controller = new AbortController();
+  const second = new TurnRecovery({ session: sibling, signal: controller.signal }).run(input);
+  controller.abort();
+  expect((await second).aborted).toBe(true);
+  expect(sends).toHaveLength(1);
+  expect((await first).text).toBe('ok');
+  expect(Date.now()).toBeGreaterThanOrEqual(until);
+  expect(sends).toEqual([JSON.stringify(input), JSON.stringify(input)]);
+  expect(router.getQuotaPause('brief_architect')).toBeUndefined();
+  await session.close();
+  await sibling.close();
+});
+
+test('quota reset text and ordinary throttling are distinct', async () => {
+  const { resetDelay, isQuotaResponse, QuotaWindows } = await import('../packages/router/src/quota');
+  expect(resetDelay('OpenCode Go usage limit reached (5-hour, resets in 1h 38m)')).toBe(5880000);
+  expect(resetDelay('resets in 30s')).toBe(30000);
+  expect(resetDelay('no reset')).toBeUndefined();
+  expect(isQuotaResponse(429, 'GoUsageLimitError')).toBe(true);
+  expect(isQuotaResponse(429, 'Too many requests')).toBe(false);
+  const windows = new QuotaWindows();
+  windows.pause('one', 30000);
+  const end = windows.current('one')!.until;
+  windows.pause('one', 1000);
+  expect(windows.current('one')?.until).toBe(end);
+});
+
+test('skips unconfigured native API fallback before trying next target', async () => {
+  const { config } = loadConfig(EXAMPLE_CONFIG);
+  config.providers.offline = { runtime: 'openai_compat', policyZone: 'defensive_frontier', billing: 'self_hosted' };
+  config.modelRoles.auditor_deep!.primary = 'offline/test';
+  config.providers.missing_key = { ...config.providers.openai_api!, apiKeyEnv: 'SHRIKE_TEST_MISSING_KEY' };
+  config.retry.fallbackChains.auditor_deep = ['missing_key/test', 'codex_local/test'];
+  config.retry.maxAttemptsPerModel = 1;
+  const store = new AuthStore(join(makeTempDir(), 'auth.db'));
+  const runtime: AgentRuntime = {
+    kind: 'openai_compat',
+    async healthCheck() { return { ok: true, latencyMs: 1 }; },
+    async spawnSession(spec) { return textSession('mock', spec.modelId); },
+  };
+  try {
+    const router = new ModelRouter(config, {
+      openai_compat: { ...runtime, async spawnSession() { throw new Error('unavailable'); } },
+      harness_jsonrpc: runtime, harness_acp: runtime,
+    }, { authStore: store });
+    const session = await router.spawnForRole('auditor_deep', baseSpec());
+    expect(session.providerId).toBe('codex_local');
+    await session.close();
+  } finally { store.close(); }
+});
+
+test('multi-account quota exhaustion rotates immediately without waiting', async () => {
+  const { config } = loadConfig(EXAMPLE_CONFIG);
+  config.providers.opencode_go = {
+    runtime: 'direct_api',
+    adapter: 'openai',
+    baseUrl: 'https://opencode.ai/zen/go/v1',
+    apiKeyEnv: 'SHRIKE_TEST_MISSING_OPENCODE_KEY',
+    policyZone: 'defensive_frontier',
+    billing: 'subscription',
+  };
+  config.modelRoles.auditor_deep!.primary = 'opencode_go/deepseek-v4.1-flash';
+  config.retry.fallbackChains.auditor_deep = [];
+  config.retry.maxWaitMs = 1;
+
+  const store = new AuthStore(join(makeTempDir(), 'auth.db'));
+  const cred1 = store.saveCredential({
+    providerId: 'opencode_go',
+    type: 'api_key',
+    accountLabel: 'default',
+    accessToken: 'sk-acct-1',
+    setAsDefault: true,
+  });
+  const cred2 = store.saveCredential({
+    providerId: 'opencode_go',
+    type: 'api_key',
+    accountLabel: 'acct2',
+    accessToken: 'sk-acct-2',
+    setAsDefault: false,
+  });
+
+  const usedCreds: Array<number | undefined> = [];
+  let quotaWaits = 0;
+  const runtime: AgentRuntime = {
+    kind: 'direct_api',
+    async healthCheck() { return { ok: true, latencyMs: 1 }; },
+    async spawnSession(spec) {
+      const credId = spec.credentialId ?? cred1.id;
+      return {
+        ...textSession(`sess-${credId}`, spec.modelId),
+        credentialId: credId,
+        async *send(_input, response) {
+          usedCreds.push(credId);
+          if (credId === cred1.id) {
+            response?.(429, new Headers());
+            yield {
+              type: 'error',
+              payload: {
+                message: 'HTTP 429: GoUsageLimitError (resets in 43h)',
+                retryable: false,
+                quotaExhausted: true,
+              },
+              timestampMs: Date.now(),
+            };
+          } else {
+            yield { type: 'text_delta', payload: { text: 'rotated-ok' }, timestampMs: Date.now() };
+          }
+        },
+      };
+    },
+  };
+
+  try {
+    const router = new ModelRouter(config, allRuntimes(runtime), { authStore: store });
+    const session = await router.spawnForRole('auditor_deep', baseSpec());
+    const result = await new TurnRecovery({
+      session,
+      onQuotaWait: () => { quotaWaits += 1; },
+    }).run({ role: 'user', content: 'hello' });
+
+    expect(result.text).toBe('rotated-ok');
+    expect(quotaWaits).toBe(0);
+    expect(usedCreds).toEqual([cred1.id, cred2.id]);
+    expect(router.getQuotaPause('auditor_deep')).toBeUndefined();
+
+    // Subsequent sessions should immediately pick healthy cred2.
+    const nextSession = await router.spawnForRole('auditor_deep', baseSpec('second'));
+    expect(nextSession.credentialId).toBe(cred2.id);
+    await session.close();
+    await nextSession.close();
+  } finally {
+    store.close();
+  }
+});
+
+test('multi-account quota pause waits only until earliest account reset', async () => {
+  const { config } = loadConfig(EXAMPLE_CONFIG);
+  config.providers.opencode_go = {
+    runtime: 'direct_api',
+    adapter: 'openai',
+    baseUrl: 'https://opencode.ai/zen/go/v1',
+    apiKeyEnv: 'SHRIKE_TEST_MISSING_OPENCODE_KEY',
+    policyZone: 'defensive_frontier',
+    billing: 'subscription',
+  };
+  config.modelRoles.auditor_deep!.primary = 'opencode_go/deepseek-v4.1-flash';
+  config.retry.fallbackChains.auditor_deep = [];
+  config.retry.maxWaitMs = 1;
+
+  const store = new AuthStore(join(makeTempDir(), 'auth.db'));
+  const cred1 = store.saveCredential({
+    providerId: 'opencode_go',
+    type: 'api_key',
+    accountLabel: 'default',
+    accessToken: 'sk-acct-1',
+    setAsDefault: true,
+  });
+  const cred2 = store.saveCredential({
+    providerId: 'opencode_go',
+    type: 'api_key',
+    accountLabel: 'acct2',
+    accessToken: 'sk-acct-2',
+    setAsDefault: false,
+  });
+
+  const hits = new Map<number, number>();
+  const waitedUntil: number[] = [];
+  const runtime: AgentRuntime = {
+    kind: 'direct_api',
+    async healthCheck() { return { ok: true, latencyMs: 1 }; },
+    async spawnSession(spec) {
+      const credId = spec.credentialId ?? cred1.id;
+      return {
+        ...textSession(`sess-${credId}`, spec.modelId),
+        credentialId: credId,
+        async *send(_input, response) {
+          const count = (hits.get(credId) ?? 0) + 1;
+          hits.set(credId, count);
+          if (credId === cred1.id) {
+            response?.(429, new Headers({ 'retry-after-ms': '500' }));
+            yield {
+              type: 'error',
+              payload: { message: 'HTTP 429: GoUsageLimitError', quotaExhausted: true },
+              timestampMs: Date.now(),
+            };
+          } else if (count === 1) {
+            response?.(429, new Headers({ 'retry-after-ms': '80' }));
+            yield {
+              type: 'error',
+              payload: { message: 'HTTP 429: GoUsageLimitError', quotaExhausted: true },
+              timestampMs: Date.now(),
+            };
+          } else {
+            yield { type: 'text_delta', payload: { text: 'woke-on-acct2' }, timestampMs: Date.now() };
+          }
+        },
+      };
+    },
+  };
+
+  try {
+    const router = new ModelRouter(config, allRuntimes(runtime), { authStore: store });
+    const session = await router.spawnForRole('auditor_deep', baseSpec());
+    const start = Date.now();
+    const result = await new TurnRecovery({
+      session,
+      onQuotaWait: (p) => {
+        waitedUntil.push(p.until);
+        expect(p.until - start).toBeLessThanOrEqual(250);
+      },
+    }).run({ role: 'user', content: 'hello' });
+
+    expect(result.text).toBe('woke-on-acct2');
+    expect(waitedUntil.length).toBeGreaterThanOrEqual(1);
+    expect(router.getQuotaPause('auditor_deep')?.until ?? 0).toBeLessThanOrEqual(start + 250);
+    await session.close();
+  } finally {
+    store.close();
+  }
+});

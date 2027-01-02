@@ -24,6 +24,7 @@ interface RetryPolicy {
 export interface TurnRecoveryOptions {
   readonly session: AgentSession;
   readonly signal?: AbortSignal;
+  readonly onQuotaWait?: (pause: import('./quota').QuotaPause) => void;
   readonly beforeAttempt?: () => boolean;
   readonly retryConfig?: () => RetryConfig;
   readonly maxTransientTurnRetries?: number;
@@ -76,6 +77,33 @@ export class TurnRecovery {
     for (;;) {
       if (this.aborted()) return { text: '', toolCalls: [], aborted: true };
       if (expired()) return timeout;
+      const pause = this.options.session.quotaPause;
+      if (pause) {
+        if (this.options.session.recover) {
+          const recovery = await this.options.session.recover({
+            message: 'Provider quota paused',
+            quotaExhausted: true,
+            cooldownMs: Math.max(1000, pause.until - Date.now()),
+            budget,
+            credentialOnly: true,
+          });
+          if (this.aborted()) return { text: '', toolCalls: [], aborted: true };
+          if (recovery) {
+            this.noteRecovery(recovery, retryAttempt + 1);
+            continue;
+          }
+        }
+        const remaining = pause.until - Date.now();
+        if (!budget.fitsDeadline(remaining)) return timeout;
+        this.options.onQuotaWait?.(pause);
+        try {
+          const signals = [this.options.signal, this.options.session.signal].filter((s): s is AbortSignal => !!s);
+          await waitForRetry(Math.min(remaining, 2_147_483_647), AbortSignal.any(signals));
+        } catch {
+          return { text: '', toolCalls: [], aborted: true };
+        }
+        continue;
+      }
       let text = '';
       let reasoning = '';
       let error: string | undefined;
@@ -124,6 +152,26 @@ export class TurnRecovery {
       }
       if (expired()) return timeout;
 
+      // A provider-declared quota window is separate from transient backoff.
+      // Replay only rejected requests, never turns with completed server tools.
+      if ((quotaExhausted || error === 'Provider quota paused') && session.quotaPause) {
+        if (session.recover) {
+          const recovery = await session.recover({
+            message: error,
+            status,
+            quotaExhausted: true,
+            cooldownMs: Math.max(1000, session.quotaPause.until - Date.now()),
+            budget,
+            credentialOnly: true,
+          });
+          if (this.aborted()) return { text, toolCalls, error, aborted: true };
+          if (recovery) {
+            this.noteRecovery(recovery, retryAttempt + 1);
+            continue;
+          }
+        }
+        continue;
+      }
       const policy = this.policy();
       status ??= parseHttpStatus(error);
       const backoffMs = calculateRetryBackoffDelayMs(

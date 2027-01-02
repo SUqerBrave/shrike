@@ -164,7 +164,7 @@ retry:
   backoffBaseMs: 1000
   backoffMaxMs: 60000
   maxWaitMs: 300000                # 请求恢复累计等待上限（毫秒）；0 表示不限
-  pauseOnQuotaExhausted: true
+  pauseOnQuotaExhausted: true       # 明确额度重置时间时同组等待，到期自动重试
   fallbackChains:
     brief_architect:
       - claude_code/claude-sonnet-4.5

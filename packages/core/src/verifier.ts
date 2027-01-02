@@ -1,3 +1,5 @@
+import { existsSync, readdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import type { DispatchInvestigationRequest, DispatchReceipt, ToolBus } from '@shrike/mcp-server';
 import { VerifierUnavailableError, type ModelRouter } from '@shrike/router';
 import {
@@ -302,6 +304,33 @@ export async function ensureSharedSandboxEnv(
   return task;
 }
 
+export function cleanupVerificationCaches(verificationsDir: string, runId?: string): number {
+  if (runId) sharedEnvBootstrapCache.delete(runId);
+  if (!existsSync(verificationsDir)) return 0;
+  let removed = 0;
+  const safeRm = (target: string) => {
+    if (!existsSync(target)) return;
+    try {
+      rmSync(target, { recursive: true, force: true });
+      removed += 1;
+    } catch {
+      // Best-effort cleanup of heavy build caches.
+    }
+  };
+  safeRm(join(verificationsDir, '_shared'));
+  try {
+    for (const entry of readdirSync(verificationsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !entry.name.startsWith('vt-')) continue;
+      for (const heavy of ['target', 'node_modules', '.gradle']) {
+        safeRm(join(verificationsDir, entry.name, heavy));
+      }
+    }
+  } catch {
+    // Best-effort cleanup.
+  }
+  return removed;
+}
+
 export async function runSingleVerificationTask(
   opts: RunSingleVerificationTaskOptions,
 ): Promise<SingleVerificationOutcome> {
@@ -457,7 +486,7 @@ export async function runSingleVerificationTask(
     }
     return {
       status: 'failed',
-      summary: 'no verification result submitted',
+      summary: loopRes.error ?? 'no verification result submitted',
       classification: 'static_only',
       proxyClient,
     };

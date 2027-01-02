@@ -226,6 +226,7 @@ export class TuiController {
       configDirty: loaded.dirty,
       modelHubTab: 'roles',
       requestStats: new Map(),
+      quotaWindows: new Map(),
       requestOffset: 0,
       selectedRequestSettingIdx: 0,
       selectedRoleIdx: 0,
@@ -622,6 +623,7 @@ export class TuiController {
   cancelAudit(): boolean {
     if (!this.activeAudit) return false;
     this.activeAudit.abort();
+    this.state.quotaWindows.clear();
     this.state.statusNotice = 'Cancelling audit…';
     this.notify();
     return true;
@@ -735,7 +737,7 @@ export class TuiController {
         try {
           checkpointTargets = candidates.filter((id) => {
             const cp = store.loadAgentCheckpoint(id);
-            return Boolean(cp && cp.history.length > 0);
+            return Boolean(cp && (cp.history.length > 0 || cp.pendingInput));
           });
         } finally {
           store.close();
@@ -746,7 +748,7 @@ export class TuiController {
       const store = RunStore.openExisting(runsRoot, runId);
       try {
         const cp = store.loadAgentCheckpoint(agentId);
-        if (cp && cp.history.length > 0) {
+        if (cp && (cp.history.length > 0 || cp.pendingInput)) {
           checkpointTargets = [agentId];
         } else {
           needsResumeRun = true;
@@ -769,6 +771,7 @@ export class TuiController {
     const controller = new AbortController();
     this.activeAudit = controller;
     this.state.auditRunning = true;
+    this.state.quotaWindows.clear();
     this.state.currentStage = 'audit';
     if (!this.state.stats.startedAtMs) {
       this.state.stats.startedAtMs = Date.now();
@@ -953,8 +956,8 @@ export class TuiController {
     this.notify();
   }
 
-  async openLoginOverlay(providerId?: string): Promise<void> {
-    await this.loginOverlay.openLoginOverlay(providerId);
+  async openLoginOverlay(providerId?: string, accountLabel?: string): Promise<void> {
+    await this.loginOverlay.openLoginOverlay(providerId, accountLabel);
   }
 
   private openLogoutOverlay(): void {
@@ -1187,7 +1190,7 @@ export class TuiController {
           'assistant',
           [
             '/audit [path] [--deep]                  启动白盒审计',
-            '/login [provider]                       登录订阅或 API Provider（凭据存 ~/.shrike/auth.db）',
+            '/login [provider] [account]             登录或添加多账号 Provider 凭据（额度用尽自动轮换）',
             '/logout [provider]                      选择账号退出，指定 Provider 时退出其全部账号',
             '/models (Ctrl+P)                        打开 Model Hub',
             '/requests                               查看统计并调整 Provider 限流、重试与恢复策略',
@@ -1209,9 +1212,11 @@ export class TuiController {
           'Commands & Shortcuts',
         );
         break;
-      case 'login':
-        await this.openLoginOverlay(args[0]);
+      case 'login': {
+        const accountLabel = args[1] === '--account' ? args[2] : args[1];
+        await this.openLoginOverlay(args[0], accountLabel);
         break;
+      }
       case 'continue':
         await this.continueSelectedAgent(args);
         break;

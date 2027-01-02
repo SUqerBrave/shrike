@@ -371,6 +371,36 @@ describe('Phase 1: TaskScheduler live enqueueing, priority, and parent-child lif
     }
   });
 
+  test('paused tasks stay pending until reset and leave other roles runnable', async () => {
+    const env = makeTempEnv();
+    const runStore = new RunStore(env.runsDir, 'quota-queue');
+    try {
+      const coordinator = new AgentCoordinator(runStore);
+      coordinator.register({ agentId: 'root', name: 'Root', role: 'auditor_deep', status: 'running' });
+      let until = Infinity;
+      const scheduler = new TaskScheduler({
+        runStore, coordinator, control: new RunControl(), maxConcurrent: 1,
+        blockedUntil: role => role === 'sast_triage' ? until : undefined,
+      });
+      const roles = ['sast_triage', 'auditor_deep'] as const;
+      scheduler.enqueue(roles.map(role => ({
+        taskId: role, agentId: role, agentName: role, unitId: 'u', role,
+        payload: { skills: [], prompt: 'test' },
+      })));
+      const started: string[] = [];
+      await scheduler.drain(async task => {
+        if (task.role === 'auditor_deep') until = Date.now() + 30;
+        started.push(task.role);
+        return { status: 'completed' };
+      });
+      expect(started).toEqual(['auditor_deep', 'sast_triage']);
+      expect(Date.now()).toBeGreaterThanOrEqual(until);
+    } finally {
+      runStore.close();
+      env.cleanup();
+    }
+  });
+
   test('cancellation prevents queued tasks from starting', async () => {
     const env = makeTempEnv();
     const runStore = new RunStore(env.runsDir, 'run-p1-cancel');
@@ -944,6 +974,7 @@ describe('Phase 3: Full E2E loop (Investigation A -> Verify A -> Reverse Investi
       configDirty: false,
       modelHubTab: 'roles',
       requestStats: new Map(),
+      quotaWindows: new Map(),
       requestOffset: 0,
       selectedRequestSettingIdx: 0,
       selectedRoleIdx: 0,
