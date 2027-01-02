@@ -247,7 +247,9 @@ function buildHorizontalPipelineHeader(
           ? 'active'
           : 'pending';
   const auditSt: StageVisualState =
-    allDone || (auditors.length > 0 && audDone === auditors.length && audRun === 0 && audFail === 0)
+    allDone ||
+    (auditors.length === 0 && verifiers.length > 0) ||
+    (auditors.length > 0 && audDone === auditors.length && audRun === 0 && audFail === 0)
       ? 'done'
       : audFail > 0 && audRun === 0 && isTerminalFail
         ? 'fail'
@@ -300,8 +302,12 @@ function buildHorizontalPipelineHeader(
     ),
     buildStageBox(
       '3. Audit',
-      `${audDone}/${auditors.length} done`,
-      `${formatProgressBar(audDone, audRun, audFail, auditors.length, miniBarW)} ${audPct}%`,
+      auditors.length === 0 && verifiers.length > 0
+        ? 'completed'
+        : `${audDone}/${auditors.length} done`,
+      auditors.length === 0 && verifiers.length > 0
+        ? `${formatProgressBar(1, 0, 0, 1, miniBarW)} 100%`
+        : `${formatProgressBar(audDone, audRun, audFail, auditors.length, miniBarW)} ${audPct}%`,
       auditSt,
       boxW,
       state.tick,
@@ -737,10 +743,11 @@ export function buildDashboardRows(
         }
         const mergedCount = single.dispatchMeta?.sources?.length ?? 0;
         if (mergedCount > 1) singleParts.push(style.cyan(`⇐ ×${mergedCount}`));
-        if (branchVerifiers.length > 0) {
-          const vDone = branchVerifiers.filter((v) => v.status === 'completed').length;
+        const descendantVerifiers = sub.filter((a) => a.agentId !== single.agentId && a.role === 'poc_verifier');
+        if (descendantVerifiers.length > 0) {
+          const vDone = descendantVerifiers.filter((v) => v.status === 'completed').length;
           singleParts.push(style.border('──▶'));
-          singleParts.push(`${buildCompactGlyphStrip(branchVerifiers, state.tick, 8)} ${style.dim(`${vDone}/${branchVerifiers.length}`)}`);
+          singleParts.push(`${buildCompactGlyphStrip(descendantVerifiers, state.tick, 8)} ${style.dim(`${vDone}/${descendantVerifiers.length}`)}`);
         } else if (single.status === 'running' && single.lastTool) {
           singleParts.push(style.cyan(`⚙ ${shortenText(single.lastTool, 22)}`));
         }

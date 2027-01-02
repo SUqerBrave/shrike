@@ -1198,6 +1198,37 @@ describe('OMP-style @shrike/tui helpers, composer, overlays, and Model Hub', () 
         expect(row).not.toContain('\r');
         expect(displayWidth(row)).toBeLessThanOrEqual(160);
       }
+
+      // run:started without runId must not clobber currentRunId; same runId preserves agents/findings/stats
+      const prevRunId = ctrl.state.currentRunId;
+      const prevAgentCount = ctrl.state.agents.length;
+      const prevFindingCount = ctrl.state.findings.length;
+      bus.emit({ type: 'run:started', targetPath: '/repo', mode: 'standard', verifyMode: 'auto' });
+      expect(ctrl.state.currentRunId).toBe(prevRunId);
+      bus.emit({ type: 'run:started', runId: prevRunId, targetPath: '/repo', mode: 'standard', verifyMode: 'auto' });
+      expect(ctrl.state.agents.length).toBe(prevAgentCount);
+      expect(ctrl.state.findings.length).toBe(prevFindingCount);
+
+      // Every overlay row must be padded to exact viewport cols (no trailing ghost borders)
+      const ghostCheckRows = stripAnsi(renderFrame(ctrl.state, 160, 34)).split('\n');
+      for (let i = 1; i < ghostCheckRows.length - 1; i += 1) {
+        expect(displayWidth(ghostCheckRows[i]!)).toBe(160);
+        expect(ghostCheckRows[i]!.endsWith('╯╯')).toBe(false);
+        expect(ghostCheckRows[i]!.endsWith('││')).toBe(false);
+      }
+
+      // Singleton poc_verifier must not render a self-arrow (──▶ [◌] 0/1)
+      bus.emit({
+        type: 'agent:registered',
+        agentId: 'orphan-ver-81',
+        parentId: 'root',
+        name: 'ver:vuln-0081',
+        role: 'poc_verifier',
+        status: 'waiting',
+      });
+      const singletonDash = stripAnsi(renderFrame(ctrl.state, 160, 34));
+      expect(singletonDash).toContain('ver:vuln-0081');
+      expect(singletonDash).not.toContain('ver:vuln-0081 ──▶ [◌] 0/1');
     } finally {
       ctrl.dispose();
     }

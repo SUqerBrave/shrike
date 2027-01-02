@@ -1049,7 +1049,7 @@ function stampOverlay(baseRows: string[], overlayBox: readonly string[], cols: n
   for (let i = 0; i < overlayBox.length; i++) {
     const rowIdx = startRow + i;
     if (rowIdx >= 0 && rowIdx < out.length - 1) {
-      out[rowIdx] = `${' '.repeat(leftPad)}${overlayBox[i]!}`;
+      out[rowIdx] = padRight(`${' '.repeat(leftPad)}${overlayBox[i]!}`, cols);
     }
   }
   return out;

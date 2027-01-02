@@ -37,9 +37,12 @@ export class AuditEventView {
   applyEvent(ev: ShrikeEvent): void {
     switch (ev.type) {
       case 'run:started': {
-        const isSameRun = Boolean(ev.runId && this.state.currentRunId === ev.runId);
+        const isPlaceholderRunId = !ev.runId || ev.runId === 'tui';
+        const isSameRun = Boolean(
+          this.state.currentRunId && (isPlaceholderRunId || this.state.currentRunId === ev.runId),
+        );
         this.state.auditRunning = true;
-        this.state.currentRunId = ev.runId;
+        if (!isPlaceholderRunId) this.state.currentRunId = ev.runId;
         this.state.currentStage = isSameRun ? 'audit' : 'starting';
         this.state.splitAgentView = true;
         this.state.requestStats.clear();

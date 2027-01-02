@@ -155,7 +155,7 @@ export async function resumeAuditRun(opts: ResumeAuditOptions): Promise<ResumeAu
     const priorCosts = opts.router.ledger.snapshot();
     active = resumedMeta;
     runStore.saveRunMetadata(resumedMeta);
-    eventBus.emit({ type: 'run:started', targetPath: absTarget, mode: meta.mode, verifyMode });
+    eventBus.emit({ runId: opts.runId, type: 'run:started', targetPath: absTarget, mode: meta.mode, verifyMode });
 
     let resumedWorkers = 0;
     if (canRecoverWorkers && auditPlan) {
@@ -164,6 +164,7 @@ export async function resumeAuditRun(opts: ResumeAuditOptions): Promise<ResumeAu
       const pendingTasks = tasks.filter((t) => t.status !== 'completed');
       if (pendingTasks.length > 0) {
         eventBus.emit({
+          runId: opts.runId,
           type: 'stage:changed',
           stage: 'audit',
           detail: `Resuming ${pendingTasks.length} unfinished worker task(s)`,
@@ -219,7 +220,7 @@ export async function resumeAuditRun(opts: ResumeAuditOptions): Promise<ResumeAu
     // Resume Stage 4 if requested
     let patchSummary: { approved: string[]; withheld: string[] } | undefined;
     if (opts.enablePatch && summarizeRun(coordinator.list(), control.reason).status === 'completed') {
-      eventBus.emit({ type: 'stage:changed', stage: 'patch', detail: 'Continuing patch review' });
+      eventBus.emit({ runId: opts.runId, type: 'stage:changed', stage: 'patch', detail: 'Continuing patch review' });
       patchSummary = await runPatchAndBlindReviewStage({
         runId: opts.runId,
         repoRoot: absTarget,
@@ -234,7 +235,7 @@ export async function resumeAuditRun(opts: ResumeAuditOptions): Promise<ResumeAu
       });
     }
 
-    eventBus.emit({ type: 'stage:changed', stage: 'report', detail: 'Writing reports' });
+    eventBus.emit({ runId: opts.runId, type: 'stage:changed', stage: 'report', detail: 'Writing reports' });
     const outcome = summarizeRun(coordinator.list(), control.reason);
     const completedMeta: RunMetadata = {
       ...resumedMeta,
@@ -260,6 +261,7 @@ export async function resumeAuditRun(opts: ResumeAuditOptions): Promise<ResumeAu
     const exitCode = reportExitCode(enrichedMeta, finalFindings, opts.config.reporting.defaultFailOn);
     if (outcome.status === 'completed') {
       eventBus.emit({
+        runId: opts.runId,
         type: 'run:completed',
         unitsAudited: auditPlan?.selectedUnits.length ?? 0,
         exitCode,
@@ -267,7 +269,7 @@ export async function resumeAuditRun(opts: ResumeAuditOptions): Promise<ResumeAu
         activeFindings: finalFindings.filter((f) => f.state !== 'RuledOut').length,
       });
     } else {
-      eventBus.emit({ type: 'run:failed', status: outcome.status, exitCode, error: outcome.status });
+      eventBus.emit({ runId: opts.runId, type: 'run:failed', status: outcome.status, exitCode, error: outcome.status });
     }
 
     return {
@@ -283,7 +285,7 @@ export async function resumeAuditRun(opts: ResumeAuditOptions): Promise<ResumeAu
   } catch (err) {
     if (active) {
       coordinator.setStatus('root', 'failed', 'Resume failed');
-      eventBus.emit({ type: 'run:failed', status: 'failed', exitCode: 1, error: 'Resume failed' });
+      eventBus.emit({ runId: opts.runId, type: 'run:failed', status: 'failed', exitCode: 1, error: 'Resume failed' });
       runStore.saveRunMetadata({ ...active, status: 'failed', updatedAt: new Date().toISOString() });
     }
     throw err;
